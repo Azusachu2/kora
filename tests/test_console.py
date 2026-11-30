@@ -86,6 +86,11 @@ async def test_admin_data_needs_an_admin_token_but_the_page_does_not(services, m
     page = await http.get("/console/")
     assert page.status_code == 200 and "Kora Console" in page.text
     assert "http://" not in page.text and "https://" not in page.text          # 不依赖外部资源
+    # 图标随页面一起公开提供，不需要 Token。
+    assert 'rel="icon"' in page.text and 'src="logo.png"' in page.text
+    for name in ("favicon.png", "logo.png"):
+        icon = await http.get(f"/console/{name}")
+        assert icon.status_code == 200 and icon.headers["content-type"] == "image/png" and icon.content[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 @pytest.mark.asyncio

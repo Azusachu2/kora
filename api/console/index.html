@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kora Console</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="logo.png">
 <style>
 :root {
   --bg:#f3f2ee; --panel:#fff; --line:#e6e3dc; --soft:#f7f6f2; --text:#1d2321; --muted:#7a807c; --faint:#b9bdb8;
@@ -25,7 +27,7 @@ button:disabled { cursor:default; opacity:.5; }
 header { height:56px; flex:none; display:flex; align-items:center; gap:14px; padding:0 18px; background:var(--panel); border-bottom:1px solid var(--line); }
 .brand { display:flex; align-items:center; gap:8px; font-weight:600; font-size:16px; }
 .brand small { font-weight:400; color:var(--muted); font-size:13px; }
-.logo { width:26px; height:26px; border-radius:7px; background:var(--dark); color:#fff; display:grid; place-items:center; font:700 14px var(--serif); }
+.logo { width:30px; height:30px; display:block; }
 .seg { display:inline-flex; border:1px solid var(--line); border-radius:9px; padding:2px; background:var(--soft); }
 .seg button { border:0; background:transparent; padding:4px 12px; border-radius:7px; color:var(--muted); }
 .seg button.on { background:var(--panel); color:var(--text); box-shadow:0 1px 2px rgba(0,0,0,.08); }
@@ -153,7 +155,7 @@ details.step[open] > summary::after { transform:rotate(90deg); }
 </head>
 <body>
 <header>
-  <div class="brand"><div class="logo">K</div>Kora <small>Console</small></div>
+  <div class="brand"><img class="logo" src="logo.png" alt="">Kora <small>Console</small></div>
   <div class="seg" id="mode"><button data-mode="live" class="on" data-t="live"></button><button data-mode="replay" data-t="replay"></button></div>
   <div class="spacer"></div>
   <span class="stat"><span class="dot" id="conn"></span><span id="model">…</span></span>

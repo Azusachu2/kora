@@ -1,3 +1,5 @@
+<p align="center"><img src="api/console/logo.png" alt="Kora" width="120"></p>
+
 # Kora
 
 Kora 是面向客服场景的多 Agent 应用，提供通用咨询、技术支持、账单处理和升级转人工等处理路径。它把意图识别、Agent 路由、知识库检索、外部工具、会话记忆和评测串在同一条对话链路中，适合学习 Agent 工程、验证业务流程和扩展自己的客服场景。
