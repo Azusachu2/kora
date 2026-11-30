@@ -71,6 +71,16 @@ main { flex:1; min-height:0; display:grid; grid-template-columns:minmax(300px,.9
 .composer form { display:flex; align-items:flex-end; gap:8px; border:1px solid var(--line); border-radius:12px; padding:8px 8px 8px 12px; }
 .composer textarea { flex:1; border:0; outline:0; resize:none; font:inherit; height:44px; background:transparent; }
 .send { width:34px; height:34px; border-radius:9px; border:0; background:var(--dark); color:#fff; font-size:16px; }
+.actions { max-width:92%; margin-top:4px; }
+.actions .label { margin:8px 2px 2px; }
+.action { border:1px solid #f0d9b5; background:var(--warn-soft); border-radius:10px; padding:8px 10px; margin-top:6px; }
+.action-head { display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-size:12px; color:var(--muted); }
+.action-summary { font-size:12.5px; margin:6px 0 2px; word-break:break-all; color:var(--text); }
+.action-note { font-size:12.5px; color:var(--muted); margin-top:4px; word-break:break-word; }
+.action-note.bad { color:var(--bad); }
+.action-buttons { display:flex; gap:6px; margin-top:8px; }
+.btn.primary { background:var(--dark); border-color:var(--dark); color:#fff; }
+.btn.primary:hover { background:#2c3b35; }
 .replay-item { border:1px solid var(--line); border-radius:10px; padding:9px 12px; margin-bottom:8px; cursor:pointer; }
 .replay-item:hover { background:var(--soft); }
 
@@ -198,7 +208,11 @@ const TEXT = {
        steps:{memory_read:"读取 Redis 工作记忆和业务字段，以及 ChromaDB 画像和情景记忆", compose:"汇总多个 Agent 的结果", commit:"写入 Redis：用户消息、回复、回执和本轨迹"},
        primary:"主", supporting:"辅助", queries:"路查询", results:"条资料", clarify:"先追问澄清", fallback:"降级", scores:"领域得分", reason:"路由依据",
        sources:"三路得分", firstToken:"首字", status:"状态", entitiesFound:"提取的实体", escalated:"已升级人工", unreachable:"连不上 Kora 服务",
-       handoff:"固定交接流程，不调用模型。"},
+       handoff:"固定交接流程，不调用模型。",
+       actionsTitle:"待确认操作（确认后才会执行）", confirmAction:"确认执行", rejectAction:"放弃", validUntil:"有效至",
+       replayAction:"回放只显示对话当时记录的状态，不能操作。",
+       actionStatus:{pending:"待确认", executing:"执行中", executed:"已执行", failed:"执行失败", outcome_unknown:"结果未知，请先核验", rejected:"已放弃"},
+       risk:{money:"资金", permission:"权限", notification:"通知", production:"生产环境", delete:"删除", modify:"修改"}},
   en: {live:"Live", replay:"Replay", turns:"Turns", calls:"Model calls", cost:"Cost", newSession:"New session", conversation:"Conversation", database:"Database",
        business:"Business", sessionState:"Session state", snapshot:"Snapshot", trace:"Trace", traceHint:"multi-agent orchestration", lgNode:"node", lgModel:"model",
        lgTool:"tool", lgMemory:"memory", tokenTitle:"Admin token required", tokenHelp:"Auth is enabled; console data endpoints are admin-only. The token stays in this browser.",
@@ -214,7 +228,11 @@ const TEXT = {
        steps:{memory_read:"read Redis working memory and fields, plus ChromaDB profile and episodic memory", compose:"merge the agents' results", commit:"write to Redis: user message, reply, receipt and this trace"},
        primary:"primary", supporting:"supporting", queries:"queries", results:"results", clarify:"ask to clarify first", fallback:"fallback", scores:"domain scores", reason:"routing reason",
        sources:"source scores", firstToken:"first token", status:"status", entitiesFound:"entities", escalated:"escalated", unreachable:"Cannot reach Kora",
-       handoff:"Fixed handoff, no model call."},
+       handoff:"Fixed handoff, no model call.",
+       actionsTitle:"Pending actions (run only after you confirm)", confirmAction:"Confirm", rejectAction:"Discard", validUntil:"valid until",
+       replayAction:"Replay shows the status recorded at chat time; actions can't be taken here.",
+       actionStatus:{pending:"pending", executing:"running", executed:"done", failed:"failed", outcome_unknown:"outcome unknown, check first", rejected:"discarded"},
+       risk:{money:"money", permission:"permission", notification:"notification", production:"production", delete:"delete", modify:"modify"}},
 };
 const SAMPLES = {zh:["退款审核通过后多久能到账？","那如果是信用卡呢","登录失败，还被重复扣款了","一点开相册就闪退","有人正在盗刷我的卡！","你们服务真不错，谢谢"],
                  en:["How long does a refund take after approval?","What about credit cards?","Login failed and I was charged twice","Someone is using my card right now!","Thanks, great service"]};
@@ -289,10 +307,64 @@ function renderChat() {
       caption.innerHTML = `<span class="chip">${esc(d.intent)}</span><span class="chip">${esc([d.primary_agent, ...(d.supporting_agents || [])].join(" + "))}</span>`
         + (d.escalated ? `<span class="chip warn">${esc(t("escalated"))}</span>` : "") + `<span>${ms(d.latency_ms)}</span><a>${esc(t("viewTrace"))} →</a>`;
       caption.querySelector("a").onclick = () => selectTurn(index);
+      if ((d.pending_actions || []).length) bot.appendChild(renderActions(turn));
     }
     box.appendChild(bot);
   });
   box.scrollTop = box.scrollHeight;
+}
+
+// ── 待确认动作：Agent 只生成草稿，用户点按钮后由 /actions 接口执行 ──────────────
+const ACTION_CLASS = {pending:"warn", executing:"warn", executed:"ok", failed:"bad", outcome_unknown:"bad", rejected:""};
+
+function renderActions(turn) {
+  const box = el(`<div class="actions"><div class="label">${esc(t("actionsTitle"))}</div></div>`);
+  for (const draft of turn.done.pending_actions) {
+    const view = {...draft, ...((turn.actions || {})[draft.draft_id] || {})};
+    const open = view.status === "pending";
+    const expires = open && view.expires_at ? `<span>${esc(t("validUntil"))} ${esc(String(view.expires_at).slice(11, 16))}</span>` : "";
+    const node = el(`<div class="action" data-draft="${esc(draft.draft_id)}">
+      <div class="action-head">${(view.risk_categories || []).map(c => `<span class="chip warn">${esc(t("risk")[c] || c)}</span>`).join("")}
+        <span class="chip ${ACTION_CLASS[view.status] ?? ""}">${esc(t("actionStatus")[view.status] || view.status)}</span>${expires}</div>
+      <div class="action-summary mono">${esc(view.summary)}</div>
+      ${view.note ? `<div class="action-note ${view.bad ? "bad" : ""}">${esc(view.note)}</div>` : ""}
+      ${open && S.mode === "live" ? `<div class="action-buttons"><button type="button" class="btn primary" data-do="confirm" ${view.busy ? "disabled" : ""}>${esc(t("confirmAction"))}</button>
+        <button type="button" class="btn" data-do="reject" ${view.busy ? "disabled" : ""}>${esc(t("rejectAction"))}</button></div>` : ""}
+      ${open && S.mode === "replay" ? `<div class="action-note">${esc(t("replayAction"))}</div>` : ""}</div>`);
+    node.querySelectorAll("[data-do]").forEach(button => { button.onclick = () => decideAction(turn, draft.draft_id, button.dataset.do); });
+    box.appendChild(node);
+  }
+  return box;
+}
+
+function actionNote(view) {
+  if (view.status === "executed") return view.result == null ? "" : short(JSON.stringify(view.result), 160);
+  return view.error || (view.result == null ? "" : short(JSON.stringify(view.result), 160));
+}
+
+async function decideAction(turn, draftId, decision) {
+  turn.actions = turn.actions || {};
+  if ((turn.actions[draftId] || {}).busy) return;
+  turn.actions[draftId] = {...(turn.actions[draftId] || {}), busy:true};
+  renderChat();
+  const token = localStorage.getItem("kora_token");
+  let state;
+  try {
+    // 不走 api()：这里的 403 可能是规则拒绝（例如需要管理员），不应弹出“需要管理员 Token”。
+    const response = await fetch(`/actions/${encodeURIComponent(draftId)}/${decision}`, {method:"POST",
+      headers:{"Content-Type":"application/json", ...(token ? {Authorization:`Bearer ${token}`} : {})},
+      body: JSON.stringify({user_id:S.userId})});
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) $("auth").classList.add("show");
+    if (response.ok) state = {...data, note:actionNote(data), bad:data.status === "failed" || data.status === "outcome_unknown"};
+    else {
+      const detail = data.detail ?? "";
+      const message = typeof detail === "string" ? detail : detail.message || JSON.stringify(detail);
+      state = {...((detail && detail.action) || {}), note:`${response.status} · ${message}`, bad:true};
+    }
+  } catch (error) { state = {note:error.message, bad:true}; }
+  turn.actions[draftId] = {...state, busy:false};
+  renderChat();
 }
 
 async function renderReplayList() {

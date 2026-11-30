@@ -89,6 +89,25 @@ async def test_admin_data_needs_an_admin_token_but_the_page_does_not(services, m
 
 
 @pytest.mark.asyncio
+async def test_console_can_confirm_the_drafts_the_chat_returns(services):  # noqa: F811
+    from test_chat_reliability import refund_tool, text_response, tool_use
+    memory, orch, model, http = services
+    page = (await http.get("/console/")).text
+    # 按钮调用的就是 /actions 接口，中英文文案都有。
+    assert "/actions/${encodeURIComponent(draftId)}/${decision}" in page and 'data-do="confirm"' in page
+    for key in ("actionsTitle:", "confirmAction:", "rejectAction:", "actionStatus:", "replayAction:"):
+        assert page.count(key) == 2
+    refund = __import__("unittest.mock").mock.AsyncMock(return_value={"success": True})
+    orch.set_shared_tools({"refund": refund_tool(refund)})
+    model.messages.create.side_effect = [tool_use(), text_response("请确认")]
+    draft = (await http.post("/chat", json=body())).json()["pending_actions"][0]
+    # 页面读取的字段必须都在接口返回里。
+    assert {"draft_id", "status", "risk_categories", "summary", "expires_at", "result", "error"} <= set(draft)
+    done = (await http.post(f"/actions/{draft['draft_id']}/confirm", json={"user_id": "u"})).json()
+    assert done["status"] == "executed" and refund.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_not_ready_is_503(monkeypatch):
     monkeypatch.setattr(api, "_memory", None)
     import httpx
