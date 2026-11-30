@@ -39,8 +39,15 @@ class MCPServerConfig:
     timeout_s: float = 25
     cache_ttl: float = 300
     max_result_chars: int = 12000
+    # 非只读服务的动作工具风险类别（money/permission/notification/production/delete/modify）。
+    risk_categories: List[str] = field(default_factory=list)
 
     def __post_init__(self):
+        from agents.actions import RISK_CATEGORIES
+        if not set(self.risk_categories) <= RISK_CATEGORIES:
+            raise ValueError("MCP risk_categories 含未知类别")
+        if self.read_only and self.risk_categories:
+            raise ValueError("read_only=true 的 MCP 服务不能声明 risk_categories")
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,24}", self.name):
             raise ValueError("MCP 服务名必须是 1–25 位字母、数字、下划线或连字符")
         if self.transport not in {"streamable_http", "stdio"}:
@@ -137,6 +144,11 @@ class StandardMCPClient:
 
     def owns_tool(self, alias):
         return alias in self._origins
+
+    def is_read_only_tool(self, alias):
+        """只读（可安全重试）的已登记工具返回 True；动作工具或未知工具返回 False。"""
+        spec = self._agent_tools.get(alias)
+        return spec is not None and spec.retry_safe
 
     def summary(self):
         return {"servers": [{
@@ -261,10 +273,16 @@ class StandardMCPClient:
                 return {"success": result.success, "data": result.data, "error": result.error,
                         "cached": result.cached, "source": "external_mcp", "mcp_server": server, "mcp_tool": name}
 
+            retry_safe = config.read_only or bool(annotations and annotations.readOnlyHint is True and annotations.destructiveHint is not True)
+            categories: tuple = ()
+            if not retry_safe:
+                destructive = ("delete",) if annotations is None or annotations.destructiveHint is not False else ()
+                categories = tuple(dict.fromkeys([*config.risk_categories, *destructive])) or ("modify",)
+            prefix = "外部 MCP 资料工具（只读）：" if retry_safe else "外部 MCP 动作工具（只生成待确认草稿，用户确认后执行）："
             self._agent_tools[alias] = AgentToolSpec(
-                name=alias, description="外部 MCP 资料工具：" + (remote.description or remote.name)[:1500],
+                name=alias, description=prefix + (remote.description or remote.name)[:1500],
                 input_schema=remote.inputSchema, handler=agent_handler, allowed_agents=tuple(config.agents),
-                retry_safe=config.read_only or bool(annotations and annotations.readOnlyHint is True and annotations.destructiveHint is not True))
+                retry_safe=retry_safe, risk_categories=categories)
         if self._on_change:
             self._on_change()
 

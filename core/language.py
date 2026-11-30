@@ -46,10 +46,16 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "en": "Sorry, we couldn't process your request. Please try again later.",
     },
     "supplement": {"zh": "补充说明：", "en": "Additional information:"},
-    "outcome_unknown": {
-        "zh": "该请求涉及可能修改数据的工具，请先核验执行结果再发起新的请求。",
-        "en": "This request may already have changed data. Please check the result before sending a new request.",
+    # 高风险动作草稿：Agent 只生成草稿，用户确认后才执行。
+    "pending_actions": {
+        "zh": "【待确认，尚未执行】以下操作需要您确认后才会执行：",
+        "en": "[Waiting for your confirmation, not done yet] These actions will only run after you confirm them:",
     },
+    "pending_action_line": {
+        "zh": "- {summary}（草稿 {draft_id}，{minutes} 分钟内有效）",
+        "en": "- {summary} (draft {draft_id}, valid for {minutes} min)",
+    },
+    "action_summary": {"zh": "[{labels}] 调用 {tool}，参数：{args}", "en": "[{labels}] call {tool} with {args}"},
     "safety_intro": {"zh": "请先确保安全：", "en": "Please make sure you are safe first:"},
     "safety_person": {
         "zh": "如果有人受伤、身体不适，或有起火、冒烟等危险，请先远离危险，"

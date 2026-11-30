@@ -11,9 +11,11 @@ CONTAINER_NAME="kora-app"
 VERSION=${VERSION:-latest}
 REGISTRY=""  # 如果镜像在私有仓库，设置为 registry.example.com/
 
-# 默认端口映射
+# 默认端口映射：只绑定本机。对外开放请设置 BIND_ADDRESS=0.0.0.0，
+# 并在环境文件中配置 KORA_ENV=production 与 KORA_API_TOKENS。
 API_PORT=8000
 PROMETHEUS_PORT=9090
+BIND_ADDRESS=${BIND_ADDRESS:-127.0.0.1}
 
 # 默认卷映射
 DATA_DIR="./data"
@@ -63,6 +65,9 @@ Kora Docker 镜像运行工具
     --volume        自定义卷映射
     --name          自定义容器名称
     --network       自定义网络
+
+环境变量:
+    BIND_ADDRESS    端口绑定地址，默认 127.0.0.1（仅本机可访问）
 
 示例:
     ./run-image.sh run
@@ -149,14 +154,17 @@ run_container() {
 
     # 基础配置
     local image_tag="${REGISTRY}${IMAGE_NAME}:${VERSION}"
-    local default_ports="-p ${API_PORT}:8000 -p ${PROMETHEUS_PORT}:9090"
+    local default_ports="-p ${BIND_ADDRESS}:${API_PORT}:8000 -p ${BIND_ADDRESS}:${PROMETHEUS_PORT}:9090"
+    if [ "$BIND_ADDRESS" != "127.0.0.1" ] && [ "$BIND_ADDRESS" != "localhost" ]; then
+        print_warn "端口将绑定到 ${BIND_ADDRESS}，其他机器可访问；请确认已配置 KORA_ENV=production 和 KORA_API_TOKENS"
+    fi
     local default_volumes="-v ${DATA_DIR}:/app/data -v ${LOGS_DIR}:/app/logs -v ${CONFIG_DIR}:/app/config"
 
     # 根据模式调整配置
     case $mode in
         dev)
             print_info "运行开发模式容器"
-            default_ports="$default_ports -p 5678:5678"  # 添加调试端口
+            default_ports="$default_ports -p ${BIND_ADDRESS}:5678:5678"  # 添加调试端口
             restart_policy="no"
             ;;
         test)

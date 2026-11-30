@@ -48,9 +48,14 @@ class Emitter:
             self.send("reset", {})
 
     def finish(self, final: str) -> None:
-        if self.text.strip() != final.strip():
-            self.reset()
-            self.delta(final)
+        if self.text.strip() == final.strip():
+            return
+        if self.text and final.startswith(self.text):
+            # 只是在末尾追加了固定内容（如待确认动作提示），补发尾部即可，不必整段重发。
+            self.delta(final[len(self.text):])
+            return
+        self.reset()
+        self.delta(final)
 
     def close(self) -> None:
         self._queue.put_nowait(None)

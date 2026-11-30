@@ -1,0 +1,353 @@
+"""高风险动作：调用前规则校验、待确认草稿、用户确认后执行。
+
+涉及资金、权限、通知、生产环境、删除、修改的工具，Agent 最多生成草稿：
+  1. 执行器先做 JSON Schema 和规则校验，不通过直接拒绝，不生成草稿；
+  2. 通过后把工具名、参数和工具定义指纹保存为 Redis 草稿，handler 不会被调用；
+  3. 只有草稿所属用户调用 POST /actions/{draft_id}/confirm 才会执行，执行前再校验一次规则。
+
+Agent 没有任何确认工具，模型输出也无法把草稿变成已确认；确认只来自独立的 HTTP 请求。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import json
+import math
+import os
+import re
+import secrets
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+from core import language
+
+MONEY, PERMISSION, NOTIFICATION, PRODUCTION, DELETE, MODIFY = (
+    "money", "permission", "notification", "production", "delete", "modify")
+RISK_CATEGORIES = frozenset({MONEY, PERMISSION, NOTIFICATION, PRODUCTION, DELETE, MODIFY})
+# 这些类别连草稿都只允许管理员发起，确认时同样要求管理员身份。
+ADMIN_ONLY = frozenset({PERMISSION, PRODUCTION})
+CATEGORY_LABELS = {MONEY: "资金", PERMISSION: "权限", NOTIFICATION: "通知",
+                   PRODUCTION: "生产环境", DELETE: "删除", MODIFY: "修改"}
+CATEGORY_LABELS_EN = {MONEY: "money", PERMISSION: "permission", NOTIFICATION: "notification",
+                      PRODUCTION: "production", DELETE: "delete", MODIFY: "modify"}
+
+MAX_ARGS_CHARS = 8000
+MAX_RESULT_CHARS = 4000
+DECIDED_TTL_S = 7 * 86400
+EXECUTE_TIMEOUT_S = 30
+_DRAFT_ID = re.compile(r"act_[A-Za-z0-9_-]{16,64}")
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+def draft_ttl_s() -> int:
+    return int(_env_number("KORA_ACTION_DRAFT_TTL_S", 900))
+
+
+def max_amount() -> float:
+    return _env_number("KORA_ACTION_MAX_AMOUNT", 5000)
+
+
+def max_drafts_per_request() -> int:
+    return int(_env_number("KORA_ACTION_MAX_DRAFTS_PER_REQUEST", 3))
+
+
+# ── 规则校验 ──────────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class RuleContext:
+    """规则函数可见的调用上下文。phase 为 draft（生成草稿前）或 execute（确认执行前）。"""
+    user_id: str
+    role: Optional[str]
+    agent_type: str
+    phase: str
+    drafts_in_request: int = 0
+
+
+# 规则返回 None 表示通过，返回字符串表示拒绝原因。
+ActionRule = Callable[[RuleContext, Dict[str, Any]], Optional[str]]
+
+
+def requires_confirmation(spec: Any) -> bool:
+    """非只读或声明了风险类别的工具都必须经用户确认后执行。"""
+    return not spec.retry_safe or bool(spec.risk_categories)
+
+
+def check_rules(spec: Any, args: Dict[str, Any], ctx: RuleContext) -> List[str]:
+    """返回全部违规原因；空列表表示通过。规则自身抛错按不通过处理。"""
+    violations: List[str] = []
+    if requires_confirmation(spec):
+        violations.extend(_category_violations(spec, args, ctx))
+    for rule in spec.rules:
+        try:
+            message = rule(ctx, args)
+        except Exception as ex:
+            message = f"规则 {getattr(rule, '__name__', 'rule')} 校验异常（{type(ex).__name__}），按不通过处理"
+        if message:
+            violations.append(str(message)[:200])
+    return violations
+
+
+def _category_violations(spec: Any, args: Dict[str, Any], ctx: RuleContext) -> Iterator[str]:
+    categories = set(spec.risk_categories)
+    try:
+        encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError):
+        yield "动作参数必须是有效 JSON"
+        return
+    if len(encoded) > MAX_ARGS_CHARS:
+        yield f"动作参数超过 {MAX_ARGS_CHARS} 字符上限"
+    if ctx.phase == "draft" and ctx.drafts_in_request >= max_drafts_per_request():
+        yield f"单次请求最多生成 {max_drafts_per_request()} 个待确认动作"
+    admin_only = categories & ADMIN_ONLY
+    if admin_only and ctx.role != "admin":
+        labels = "、".join(CATEGORY_LABELS[c] for c in sorted(admin_only))
+        yield f"{labels}类动作只能由管理员发起和确认，请转人工处理"
+    if MONEY in categories:
+        amounts = list(_amount_fields(args))
+        if not amounts:
+            yield "资金类动作必须给出明确的金额字段（amount 或 *_amount）"
+        limit = max_amount()
+        for key, value in amounts:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                yield f"金额字段 {key} 必须是大于 0 的数字"
+            elif value > limit:
+                yield f"金额 {value:g} 超过自动处理上限 {limit:g}，需要人工审核"
+
+
+def _amount_fields(value: Any, path: str = "") -> Iterator[Tuple[str, Any]]:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            name = f"{path}.{key}" if path else str(key)
+            if str(key) == "amount" or str(key).endswith("_amount"):
+                yield name, child
+            else:
+                yield from _amount_fields(child, name)
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _amount_fields(child, f"{path}[{index}]")
+
+
+def tool_fingerprint(spec: Any) -> str:
+    """工具定义指纹；草稿生成后工具定义变化则拒绝执行。"""
+    payload = json.dumps([spec.name, spec.input_schema, sorted(spec.risk_categories), spec.retry_safe],
+                         sort_keys=True, ensure_ascii=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def summarize(spec: Any, args: Dict[str, Any], lang: str = language.DEFAULT) -> str:
+    """由工具名和参数确定性生成摘要，不使用模型文字，避免展示与实际执行不一致。"""
+    if lang == "en":
+        labels = ", ".join(CATEGORY_LABELS_EN[c] for c in spec.risk_categories)
+    else:
+        labels = "、".join(CATEGORY_LABELS[c] for c in spec.risk_categories)
+    text = json.dumps(args, ensure_ascii=False, sort_keys=True)
+    return language.text("action_summary", lang, labels=labels, tool=spec.name, args=text[:500])
+
+
+def public_view(draft: Dict[str, Any]) -> Dict[str, Any]:
+    """返回给用户的草稿视图，不含指纹、去重键等内部字段。"""
+    def iso(ts):
+        return datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts else None
+    return {
+        "draft_id": draft["draft_id"],
+        "status": draft["status"],
+        "tool_name": draft["tool_name"],
+        "risk_categories": list(draft["risk_categories"]),
+        "summary": draft["summary"],
+        "args": draft["args"],
+        "created_at": iso(draft.get("created_at")),
+        "expires_at": iso(draft.get("expires_at")),
+        "decided_at": iso(draft.get("decided_at")),
+        "result": draft.get("result"),
+        "error": draft.get("error"),
+    }
+
+
+def pending_notice(drafts: List[Dict[str, Any]], lang: str = language.DEFAULT) -> str:
+    """附加在回复末尾的固定提示，保证用户看到“尚未执行”，不依赖模型措辞。"""
+    if not drafts:
+        return ""
+    minutes = max(1, draft_ttl_s() // 60)
+    lines = ["", "", language.text("pending_actions", lang)]
+    lines += [language.text("pending_action_line", lang, summary=d["summary"], draft_id=d["draft_id"], minutes=minutes)
+              for d in drafts]
+    return "\n".join(lines)
+
+
+def unique_drafts(drafts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return list({d["draft_id"]: d for d in drafts}.values())
+
+
+# ── 草稿存储 ──────────────────────────────────────────────────────────────────
+
+class ActionError(Exception):
+    def __init__(self, status_code: int, message: str, draft: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+        self.draft = draft
+
+
+class ActionDraftStore:
+    """Redis 草稿：pending 草稿按 TTL 过期；处理后保留 7 天供核验。"""
+
+    def __init__(self, redis: Any):
+        self._redis = redis
+
+    @staticmethod
+    def _key(draft_id: str) -> str:
+        return "action_draft:" + draft_id
+
+    @staticmethod
+    def _claim_key(draft_id: str) -> str:
+        return "action_draft_claim:" + draft_id
+
+    async def create(self, *, user_id: str, conv_id: str, request_id: str, agent_type: str,
+                     spec: Any, args: Dict[str, Any], entities: Optional[Dict[str, Any]] = None,
+                     lang: str = language.DEFAULT) -> Dict[str, Any]:
+        """生成草稿；同一用户、会话、角色下相同工具和参数的 pending 草稿只保留一个。"""
+        ttl = draft_ttl_s()
+        identity = json.dumps([user_id, conv_id, agent_type, spec.name, args], sort_keys=True, ensure_ascii=True)
+        dedupe_key = "action_draft_dedupe:" + hashlib.sha256(identity.encode()).hexdigest()
+        now = time.time()
+        draft = {
+            "draft_id": "act_" + secrets.token_urlsafe(18),
+            "status": "pending",
+            "tool_name": spec.name,
+            "agent_type": agent_type,
+            "args": args,
+            "risk_categories": list(spec.risk_categories),
+            "summary": summarize(spec, args, lang),
+            "language": lang,
+            "user_id": user_id,
+            "conv_id": conv_id,
+            "request_id": request_id,
+            "entities": entities or {},
+            "fingerprint": tool_fingerprint(spec),
+            "dedupe_key": dedupe_key,
+            "created_at": now,
+            "expires_at": now + ttl,
+            "decided_at": None,
+            "result": None,
+            "error": None,
+        }
+        # 先写草稿再占去重键，避免并发读到尚未写入的草稿 ID。
+        await self._save(draft, ttl)
+        if await self._redis.set(dedupe_key, draft["draft_id"], nx=True, ex=ttl):
+            return draft
+        existing_id = await self._redis.get(dedupe_key)
+        existing = await self.get(existing_id) if existing_id else None
+        if existing and existing["status"] == "pending" and existing["expires_at"] > now:
+            await self._redis.delete(self._key(draft["draft_id"]))
+            return existing
+        await self._redis.set(dedupe_key, draft["draft_id"], ex=ttl)
+        return draft
+
+    async def get(self, draft_id: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(draft_id, str) or not _DRAFT_ID.fullmatch(draft_id):
+            return None
+        raw = await self._redis.get(self._key(draft_id))
+        return json.loads(raw) if raw else None
+
+    async def claim(self, draft_id: str, decision: str) -> bool:
+        """原子占用决定权：确认与拒绝只能成功一次。"""
+        return bool(await self._redis.set(self._claim_key(draft_id), decision, nx=True, ex=DECIDED_TTL_S))
+
+    async def save_decided(self, draft: Dict[str, Any]) -> None:
+        await self._save(draft, DECIDED_TTL_S)
+        await self._redis.delete(draft["dedupe_key"])
+
+    async def _save(self, draft: Dict[str, Any], ttl: int) -> None:
+        await self._redis.set(self._key(draft["draft_id"]), json.dumps(draft, ensure_ascii=False), ex=ttl)
+
+
+# ── 确认 / 拒绝 ───────────────────────────────────────────────────────────────
+
+class ActionService:
+    """用户对草稿的查看、拒绝和确认执行。resolve_tool(agent_type, name) 返回当前工具规格。"""
+
+    def __init__(self, store: ActionDraftStore, resolve_tool: Callable[[str, str], Any]):
+        self._store = store
+        self._resolve_tool = resolve_tool
+
+    async def view(self, draft_id: str, user_id: str) -> Dict[str, Any]:
+        return public_view(await self._owned(draft_id, user_id))
+
+    async def reject(self, draft_id: str, user_id: str) -> Dict[str, Any]:
+        draft = await self._owned(draft_id, user_id)
+        self._require_pending(draft)
+        if not await self._store.claim(draft_id, "rejected"):
+            raise ActionError(409, "草稿正在处理或已处理", public_view(draft))
+        draft.update(status="rejected", decided_at=time.time())
+        await self._store.save_decided(draft)
+        return public_view(draft)
+
+    async def confirm(self, draft_id: str, user_id: str, role: Optional[str]) -> Dict[str, Any]:
+        from agents.agent_orchestrator import Request
+
+        draft = await self._owned(draft_id, user_id)
+        self._require_pending(draft)
+        spec = self._resolve_tool(draft["agent_type"], draft["tool_name"])
+        if spec is None or tool_fingerprint(spec) != draft["fingerprint"]:
+            raise ActionError(409, "工具已下线或定义已变化，请重新发起请求", public_view(draft))
+        violations = check_rules(spec, draft["args"], RuleContext(user_id, role, draft["agent_type"], "execute"))
+        if violations:
+            raise ActionError(403, "；".join(violations), public_view(draft))
+        if not await self._store.claim(draft_id, "confirmed"):
+            raise ActionError(409, "草稿正在处理或已处理", public_view(draft))
+
+        # 先落 executing：进程在执行中崩溃时，草稿停在该状态，不会被再次确认。
+        draft.update(status="executing", decided_at=time.time())
+        await self._store.save_decided(draft)
+        req = Request(message=draft["summary"], user_id=user_id, conv_id=draft["conv_id"],
+                      entities=draft.get("entities") or {}, request_id=draft["request_id"],
+                      actor_role=role, idempotency_key=draft_id,
+                      language=draft.get("language") or language.DEFAULT)
+        try:
+            result = spec.handler(req, dict(draft["args"]))
+            if inspect.isawaitable(result):
+                result = await asyncio.wait_for(result, EXECUTE_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:
+            draft.update(status="outcome_unknown",
+                         error=f"{type(ex).__name__}：执行结果未知，请先核验业务系统再决定是否重新发起")
+        else:
+            failed = isinstance(result, dict) and result.get("success") is False
+            draft.update(status="failed" if failed else "executed", result=_bounded(result))
+        await self._store.save_decided(draft)
+        return public_view(draft)
+
+    async def _owned(self, draft_id: str, user_id: str) -> Dict[str, Any]:
+        draft = await self._store.get(draft_id)
+        # 不区分“不存在”和“不属于你”，避免泄露他人草稿是否存在。
+        if not draft or draft["user_id"] != user_id:
+            raise ActionError(404, "草稿不存在、已过期或不属于当前用户")
+        return draft
+
+    @staticmethod
+    def _require_pending(draft: Dict[str, Any]) -> None:
+        if draft["status"] != "pending":
+            raise ActionError(409, f"草稿当前状态为 {draft['status']}，不能重复处理", public_view(draft))
+        if time.time() > draft["expires_at"]:
+            raise ActionError(410, "草稿已过期，请重新发起请求", public_view(draft))
+
+
+def _bounded(result: Any) -> Any:
+    try:
+        encoded = json.dumps(result, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return {"preview": str(result)[:MAX_RESULT_CHARS], "truncated": True}
+    if len(encoded) <= MAX_RESULT_CHARS:
+        return json.loads(encoded)
+    return {"preview": encoded[:MAX_RESULT_CHARS], "truncated": True}

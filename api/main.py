@@ -26,7 +26,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field
-from core.language import text as localized
 from core.llm_utils import fast_model
 from core.performance import collect_performance, measure_stage, performance_snapshot
 from core.streaming import Emitter
@@ -268,11 +267,32 @@ app = FastAPI(
     docs_url="/docs",
 )
 
+_LOCAL_ORIGIN = r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+
+
+def _cors_settings() -> Dict[str, Any]:
+    """跨域来源：默认只允许本机页面；KORA_CORS_ORIGINS 以逗号分隔配置其他来源。"""
+    raw = os.getenv("KORA_CORS_ORIGINS", "").strip()
+    if raw:
+        return {"allow_origins": [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]}
+    return {"allow_origin_regex": _LOCAL_ORIGIN}
+
+
+_CORS = _cors_settings()
+
+
+def _origin_allowed(origin: str) -> bool:
+    if "allow_origins" in _CORS:
+        return "*" in _CORS["allow_origins"] or origin.rstrip("/") in _CORS["allow_origins"]
+    import re
+    return re.fullmatch(_CORS["allow_origin_regex"], origin) is not None
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    **_CORS,
 )
 
 
@@ -284,12 +304,20 @@ async def access_control(request: HTTPRequest, call_next):
     except (ValueError, TypeError):
         return JSONResponse({"detail": "服务鉴权配置无效"}, status_code=503)
     request.state.account = account
+    # 未启用鉴权时没有 Token 可校验，需阻止其他网站借浏览器调用本机服务：
+    # 表单上传、无请求体的 POST 属于“简单请求”，不经过 CORS 预检就会到达服务端。
+    origin = request.headers.get("origin")
+    if account is None and origin and request.method not in ("GET", "HEAD", "OPTIONS") and not _origin_allowed(origin):
+        return JSONResponse({"detail": "未启用鉴权时拒绝来自其他网站的写请求；如需允许请配置 KORA_CORS_ORIGINS"},
+                            status_code=403)
     # 控制台页面本身不含数据，数据接口仍按管理员鉴权。
     public = request.url.path == "/health" or request.url.path == "/console" or request.url.path.startswith("/console/")
     if account is not None and not public and request.method != "OPTIONS":
         if not account:
             return JSONResponse({"detail": "需要有效 Bearer Token"}, status_code=401)
-        reader = request.url.path in {"/chat", "/chat/stream", "/search", "/knowledge/stats", "/skills", "/mcp", "/mcp/"}
+        # /actions/ 下的草稿接口对普通用户开放，归属由 ActionService 按 Token 身份校验。
+        reader = request.url.path in {"/chat", "/chat/stream", "/search", "/knowledge/stats", "/skills", "/mcp", "/mcp/"} \
+            or request.url.path.startswith("/actions/")
         if not reader and account["role"] != "admin":
             return JSONResponse({"detail": "该接口需要管理员权限"}, status_code=403)
     # 流式对话在响应头发出后才真正执行，由 _stream_turn 自己计时。
@@ -351,6 +379,13 @@ class ChatResponse(BaseModel):
     retryable: bool = False
     error_code: Optional[str] = None
     performance: Dict[str, Any] = Field(default_factory=dict)
+    # Agent 生成的高风险动作草稿，均未执行；用户需调用 /actions/{draft_id}/confirm 确认。
+    pending_actions: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ActionDecisionInput(BaseModel):
+    # 未启用鉴权时用于识别草稿归属；启用鉴权后以 Token 身份为准，忽略该字段。
+    user_id: str = "anonymous"
 
 
 class ToolTraceResponse(BaseModel):
@@ -396,7 +431,7 @@ async def chat(req: ChatRequest, http_request: HTTPRequest):
     主对话接口。完整流程：
       记忆读取 → 意图识别 → Agent 路由 → 执行 → 记忆写入
     """
-    reply = await _run_turn(_bind_account(req, http_request))
+    reply = await _run_turn(_bind_account(req, http_request), role=_account_role(http_request))
     if reply.status == "failed":
         return JSONResponse(reply.model_dump(), status_code=503)
     return reply
@@ -410,20 +445,20 @@ async def chat_stream(req: ChatRequest, http_request: HTTPRequest):
     """
     req = _bind_account(req, http_request)
     emitter = Emitter()
-    task = asyncio.create_task(_stream_turn(req, emitter))
+    task = asyncio.create_task(_stream_turn(req, emitter, _account_role(http_request)))
     _stream_turns.add(task)
     task.add_done_callback(_stream_turns.discard)
     return StreamingResponse(emitter.events(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-async def _stream_turn(req: ChatRequest, emitter: Emitter) -> None:
+async def _stream_turn(req: ChatRequest, emitter: Emitter, role: Optional[str] = None) -> None:
     """后台执行一轮；响应头已是 200，失败只能用 error 事件表达。"""
     started, status = time.monotonic(), 500
     _count_request()
     with collect_performance():
         try:
-            reply = await _run_turn(req, emitter)
+            reply = await _run_turn(req, emitter, role=role)
             status = 503 if reply.status == "failed" else 200
             emitter.send("done", reply.model_dump())
         except HTTPException as ex:
@@ -450,7 +485,13 @@ def _bind_account(req: ChatRequest, http_request: HTTPRequest) -> ChatRequest:
     return req
 
 
-async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None) -> ChatResponse:
+def _account_role(http_request: HTTPRequest) -> Optional[str]:
+    """已鉴权调用方的角色；未启用鉴权时为 None。"""
+    account = getattr(http_request.state, "account", None)
+    return account["role"] if account else None
+
+
+async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None, role: Optional[str] = None) -> ChatResponse:
     """执行一轮对话；两个聊天接口共用，失败的回复由调用方决定怎样返回。"""
     from agents.agent_orchestrator import Request as OrcReq
 
@@ -499,17 +540,18 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None) -> Chat
                 intent_confidence=intent_result.confidence,
                 conversation_state=getattr(mem_ctx, "state", {}),
                 emit=emitter,
+                actor_role=role,
             )
 
-            async def before_unsafe_tool(name):
-                # 在产生副作用之前持久化；超时/崩溃后同一 ID 不会重放未知结果。
-                marker = ChatResponse(conv_id=conv_id, request_id=orch_req.request_id,
-                    response=localized("outcome_unknown", orch_req.language),
-                    intent=intent_result.intent.value, agent_type="unknown", escalated=False,
-                    latency_ms=(time.monotonic() - started) * 1000,
-                    status="failed", retryable=False, error_code="tool_outcome_unknown")
-                await _memory.commit_turn(req.user_id, conv_id, client_id, req.message, marker.model_dump())
-            orch_req.before_unsafe_tool = before_unsafe_tool
+            from agents.actions import ActionDraftStore
+            drafts = ActionDraftStore(_memory._redis)
+
+            async def create_action_draft(agent_type, spec, args):
+                # 高风险工具只落草稿，不执行；确认走独立的 /actions 接口。
+                return await drafts.create(user_id=req.user_id, conv_id=conv_id, request_id=orch_req.request_id,
+                                           agent_type=agent_type, spec=spec, args=args, entities=orch_req.entities,
+                                           lang=orch_req.language)
+            orch_req.create_action_draft = create_action_draft
 
             # 3. 执行
             with measure_stage("agent_execution"):
@@ -544,6 +586,7 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None) -> Chat
                 retryable=result.retryable,
                 error_code=result.error_code,
                 performance=performance,
+                pending_actions=result.pending_actions,
             )
             trace = _orchestrator.get_tool_trace(result.request_id)
             if trace is not None:
@@ -559,6 +602,49 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None) -> Chat
         raise HTTPException(504, "本轮处理超过 50 秒，请使用相同 client_request_id 重试") from ex
     except (ConversationBusyError, LeaseLostError) as ex:
         raise HTTPException(503, str(ex)) from ex
+
+
+def _action_service():
+    if _memory is None or _orchestrator is None:
+        raise HTTPException(503, "服务未就绪")
+    from agents.actions import ActionDraftStore, ActionService
+    return ActionService(ActionDraftStore(_memory._redis), _orchestrator.resolve_tool)
+
+
+def _action_actor(http_request: HTTPRequest, fallback_user_id: str):
+    account = getattr(http_request.state, "account", None)
+    if account:
+        return account["user_id"], account["role"]
+    return fallback_user_id, None
+
+
+async def _run_action(operation):
+    from agents.actions import ActionError
+    try:
+        return await operation
+    except ActionError as ex:
+        raise HTTPException(ex.status_code, {"message": ex.message, "action": ex.draft}) from None
+
+
+@app.get("/actions/{draft_id}", tags=["Actions"])
+async def get_action(draft_id: str, http_request: HTTPRequest, user_id: str = "anonymous"):
+    """查看自己的动作草稿及执行结果。"""
+    actor, _ = _action_actor(http_request, user_id)
+    return await _run_action(_action_service().view(draft_id, actor))
+
+
+@app.post("/actions/{draft_id}/confirm", tags=["Actions"])
+async def confirm_action(draft_id: str, body: ActionDecisionInput, http_request: HTTPRequest):
+    """用户二次确认后执行草稿；执行前再次做规则校验，同一草稿只能执行一次。"""
+    actor, role = _action_actor(http_request, body.user_id)
+    return await _run_action(_action_service().confirm(draft_id, actor, role))
+
+
+@app.post("/actions/{draft_id}/reject", tags=["Actions"])
+async def reject_action(draft_id: str, body: ActionDecisionInput, http_request: HTTPRequest):
+    """放弃草稿，之后不能再确认。"""
+    actor, _ = _action_actor(http_request, body.user_id)
+    return await _run_action(_action_service().reject(draft_id, actor))
 
 
 @app.get("/monitor")
@@ -858,11 +944,14 @@ async def mcp_status():
 
 @app.post("/integrations/mcp/call", tags=["MCP"])
 async def mcp_call(body: MCPCallInput):
-    """调试已配置的外部 MCP 工具，无需先调用 LLM。"""
+    """调试已配置的外部只读 MCP 工具，无需先调用 LLM。"""
     if _mcp_client is None or _tool_manager is None:
         raise HTTPException(503, "MCP 尚未初始化")
     if not _mcp_client.owns_tool(body.name):
         raise HTTPException(404, "MCP 工具未连接或未在配置白名单中")
+    # 调试入口没有去重和副作用回执保护，动作工具只能走对话流程。
+    if not _mcp_client.is_read_only_tool(body.name):
+        raise HTTPException(403, "调试接口只允许调用只读 MCP 工具；动作工具请通过对话流程执行")
     result = await _tool_manager.call(body.name, body.arguments)
     return {"success": result.success, "data": result.data, "error": result.error,
             "cached": result.cached, "latency_ms": round(result.latency_ms, 1)}

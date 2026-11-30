@@ -53,6 +53,8 @@ Kora 是面向客服场景的多 Agent 应用，提供通用咨询、技术支�
 | 分层记忆 | Redis 保存近期消息和摘要；ChromaDB 保存情景记忆及用户画像，为后续对话补充上下文。 |
 | 标准 MCP | 通过官方 Python SDK 接入外部 MCP 服务，也将本地知识库暴露给其他 MCP 客户端。 |
 | 动态 Skills | 从 Markdown 文件加载业务规范，根据 Agent 和关键词匹配后注入提示词，支持运行时重载。 |
+| 高风险动作二次确认 | 工具分为只读查询和动作两类。每次调用前先做规则校验；涉及资金、权限、通知、生产环境、删除、修改的动作只生成草稿，用户调用确认接口后才执行，且只执行一次。 |
+| 访问边界 | Token 绑定身份与角色；跨域默认只允许本机页面，未启用鉴权时拒绝其他网站的写请求；部署脚本默认只绑定本机端口。 |
 | 故障处理与追踪 | 工具超时、缓存、熔断；专业 Agent 故障回退；通过请求 ID 查询调用轨迹。 |
 | 评测与监控 | 异步执行意图及对话质量评测；提供在线统计、Prometheus 指标和路由降权恢复机制。 |
 
@@ -80,14 +82,22 @@ POST /chat 或 /chat/stream：鉴权、会话锁、重复请求回执检查
              |
              |  Agent 执行期间可按需调用：
              |  共享 RAG 工具 / 角色工具 / 获准的外部 MCP 工具
+             |  每次调用前：白名单 + JSON Schema + 规则校验
+             |    |-- 只读工具 ------------------> 立即执行，结果交回模型
+             |    `-- 高风险动作 ----------------> 只生成草稿，不执行
              v
-记录路由结果和工具轨迹
+记录路由结果和工具轨迹（回复末尾附“待确认，尚未执行”提示）
              |
              v
 Redis 事务写入用户消息、助手回复和响应回执
              |
-             +----------------------------> 返回 ChatResponse
+             +----------------------------> 返回 ChatResponse（含 pending_actions）
              `----------------------------> 后台记忆维护、画像更新
+
+用户 POST /actions/{draft_id}/confirm
+             |
+             v
+核对草稿归属、工具定义指纹，再次规则校验 → 抢占处理权 → 执行一次
 ```
 
 **意图识别负责路由和提供上下文。** 路由确定后先用用户原话检索一次知识库，结果随首次模型调用交给 Agent，省去“决定检索”那一轮；短追问会连同上一句再查一次并合并。资料不足时 Agent 仍可自行调用检索工具。寒暄、表扬和升级转人工不检索，其中寒暄和表扬也不提供工具。细粒度技术意图共享知识库，无需按每个意图维护一套文档。
@@ -228,6 +238,10 @@ docker compose --env-file ../Kora/.env up -d --build
 | `KORA_SKILLS_MAX_PROMPT_CHARS` | Skills 注入字符预算，默认 5000。 |
 | `KORA_ENV` | 鉴权部署模式，默认 `development`；`production` 必须配置访问 Token。 |
 | `KORA_API_TOKENS` | 访问 Token 与用户、角色的 JSON 映射，见部署章节。 |
+| `KORA_CORS_ORIGINS` | 允许跨域调用 API 的网页来源，逗号分隔；留空时只允许 `localhost` / `127.0.0.1`。 |
+| `KORA_ACTION_DRAFT_TTL_S` | 高风险动作草稿的有效期，默认 900 秒。 |
+| `KORA_ACTION_MAX_AMOUNT` | 资金类动作单笔上限，默认 5000；超出时不生成草稿，需人工审核。 |
+| `KORA_ACTION_MAX_DRAFTS_PER_REQUEST` | 一轮对话最多生成的草稿数，默认 3。 |
 
 `APP_ENV` 与 `KORA_ENV` 用途不同：前者控制 `python api/main.py` 的开发热重载，后者控制生产鉴权要求。Docker 镜像通过 Uvicorn 启动，监听地址和端口由镜像命令指定；修改 `API_HOST`、`API_PORT` 不会改变 Compose 的端口映射。
 
@@ -378,6 +392,7 @@ docker compose exec -T kora python scripts/check_embedding.py
 | `performance` | 本轮记忆读取、意图和 Agent 执行耗时，以及模型逻辑调用数、供应商返回的 token 用量和检索缓存事件；不包含问题正文。 |
 | `status` | `success` 为完整回复，`partial` 表示回复截断或仅部分 Agent 成功，`failed` 为执行失败。 |
 | `retryable`、`error_code` | 执行失败返回 HTTP 503；仅 `retryable=true` 时可以复用请求 ID 重新执行。 |
+| `pending_actions` | 本轮 Agent 生成的高风险动作草稿，均未执行；见[高风险动作二次确认](#actions)。 |
 | `latency_ms` | 从进入聊天处理、等待会话锁到生成回复的耗时；完整 HTTP 耗时（含存储提交）见 `Server-Timing` 响应头。 |
 
 ### 流式接收
@@ -445,9 +460,41 @@ for (let part; !(part = await reader.read()).done;) {
 
 聊天总超时为 50 秒。同一会话串行处理，不同会话可并行；用户和助手消息一起写入 Redis。后台记忆压缩与画像更新不阻塞回复返回。
 
-失败回执不会写入正常对话历史。可安全重试的失败在复用原 ID 时重新执行；成功和部分成功的回执直接返回。可能修改数据的工具执行前会保存不可重放标记，超时或连接中断后需要先核验业务结果，避免重复操作。自定义副作用工具必须将 `AgentToolSpec.retry_safe` 设置为 `false`；外部 MCP 工具按配置和只读声明确定。
+失败回执不会写入正常对话历史。可安全重试的失败在复用原 ID 时重新执行；成功和部分成功的回执直接返回。可能修改数据的工具在对话中只生成草稿，不会执行，所以重试对话不会重复操作；同样的草稿只保留一份。
 
 订单号、金额和日期等字段按会话保存，并在下一轮交给工具使用；切换订单或业务领域时清除旧字段。字段来源可追踪，但这些字段不代表身份已核验或业务操作已获授权。
+
+<a id="actions"></a>
+
+### 高风险动作二次确认
+
+工具分为两类，用 `make_tool(..., retry_safe=...)` 显式声明，漏传会报错：
+
+- **只读查询 / 纯计算**（`retry_safe=True`）：知识库检索、错误码说明、金额差值等，调用后立即执行。
+- **动作**（`retry_safe=False`，带 `risk_categories`：`money` 资金、`permission` 权限、`notification` 通知、`production` 生产环境、`delete` 删除、`modify` 修改；未声明时记为 `modify`）：Agent 不能单独决定，只能生成草稿。
+
+每次工具调用前都会做规则校验，不通过时返回原因，既不执行也不生成草稿：
+
+| 规则 | 适用范围 |
+|---|---|
+| 工具自带的 `rules`（返回字符串即拒绝） | 所有工具 |
+| 参数不超过 8000 字符；一轮最多 `KORA_ACTION_MAX_DRAFTS_PER_REQUEST` 份草稿 | 动作 |
+| 必须给出金额字段（`amount` 或 `*_amount`），大于 0 且不超过 `KORA_ACTION_MAX_AMOUNT` | 资金类 |
+| 只有管理员能发起和确认，普通用户请转人工 | 权限、生产环境类 |
+
+校验通过后，动作保存为 Redis 草稿，`/chat` 响应的 `pending_actions` 列出草稿，回复末尾附固定的“待确认，尚未执行”提示（随用户语言）。草稿摘要由工具名和参数直接生成，不使用模型文字，用户看到的就是将要执行的内容。
+
+用户确认后才执行：
+
+```bash
+curl -X POST http://localhost:8000/actions/<draft_id>/confirm -H 'Authorization: Bearer <用户Token>' -H 'Content-Type: application/json' -d '{}'
+curl -X POST http://localhost:8000/actions/<draft_id>/reject  -H 'Authorization: Bearer <用户Token>' -H 'Content-Type: application/json' -d '{}'
+curl http://localhost:8000/actions/<draft_id> -H 'Authorization: Bearer <用户Token>'
+```
+
+确认接口依次核对草稿归属（只能确认自己的草稿，其他人的返回 404）、状态和有效期、工具定义是否变化，按当前 Token 角色再次校验规则，用 Redis `SET NX` 保证确认和拒绝只成功一次，执行前先写入 `executing`。结果为 `executed`、`failed` 或 `outcome_unknown`：`outcome_unknown` 表示外部系统可能已经处理，需要先核验，不能再次确认。处理过的草稿保留 7 天。业务 handler 收到的 `req.idempotency_key` 是草稿 ID，可作为业务幂等键。
+
+确认只能通过独立接口完成，在对话里回复“确认”不会执行，Agent 也没有确认工具，避免模型被注入的指令替用户确认。CLI 和评测入口没有确认通道，高风险工具在那里直接被拒绝。未启用鉴权时，请求体里的 `user_id` 用来标识草稿归属，仅适合本机开发。
 
 ### 导入与检索知识库
 
@@ -515,7 +562,7 @@ General、Technical Agent 可以按需查询该服务；Billing、Escalation 不
 }
 ```
 
-此调试接口不经过 LLM。成功后可在聊天中提问，并用轨迹里的 `source=external_mcp`、`mcp_server`、`mcp_tool` 确认实际调用。
+此调试接口不经过 LLM，只允许调用只读工具；`read_only=false` 服务中的动作工具返回 403，只能通过对话流程执行。成功后可在聊天中提问，并用轨迹里的 `source=external_mcp`、`mcp_server`、`mcp_tool` 确认实际调用。
 
 ### 配置其他服务
 
@@ -523,6 +570,7 @@ General、Technical Agent 可以按需查询该服务；Billing、Escalation 不
 - 需要认证时，通过 `headers_env` 将请求头映射到服务端环境变量，例如 `{"Authorization":"PRIVATE_MCP_AUTH_HEADER"}`；该变量的值填写完整的 `Bearer ...`。
 - stdio 服务使用 `transport: "stdio"`、`command`、`args`，所需可执行程序必须存在于应用运行环境；附加环境变量通过 `env_vars` 显式配置。
 - `read_only=true` 时，工具还必须声明只读且未声明破坏性操作；缺少相应声明的工具不会开放。
+- `read_only=false` 时，未声明只读的工具按动作处理，只生成草稿、用户确认后执行；可用 `risk_categories` 声明类别，声明为破坏性（或未声明）的工具自动标记为 `delete`。
 - 配置文件已只读挂载进容器。只修改 JSON 后可 `docker compose restart kora`；同时修改环境变量时应重新创建容器。
 
 外部服务只收到调用参数，不自动收到聊天历史、画像或模型 Key。连接失败会标记断开并重试，本地工具仍可使用。返回内容超出上限会标记 `truncated=true`，预览不能当成完整原文。
@@ -736,14 +784,16 @@ KORA_API_TOKENS='{"替换为至少24字符的随机用户Token":{"user_id":"u1",
 Authorization: Bearer <Kora访问Token>
 ```
 
-- 普通用户可访问聊天、共享知识查询、Skills 列表和本地 MCP；聊天身份来自 Token 中的 `user_id`。
+- 普通用户可访问聊天、共享知识查询、Skills 列表、本地 MCP 和自己的动作草稿（`/actions/...`）；身份来自 Token 中的 `user_id`，请求体里的 `user_id` 会被忽略。
 - 管理员可访问评测、轨迹、知识库写入、监控、集成调试等接口。
 - `/health` 无需认证；启用鉴权后不公开 Agent 明细。
 - 配套前端在连接设置填写 Python API 访问 Token，仅保存在当前页面内存，刷新后需要重新填写。
 
 启用鉴权后，直接打开 `/docs` 也需要认证头。可用支持设置请求头的 HTTP 客户端测试接口；不要把模型 Key 当作 API 访问 Token。
 
-根目录 Compose 的端口绑定 `127.0.0.1`。对外访问应通过配置 HTTPS 的反向代理；Prometheus 抓取 `/metrics` 需要管理员凭据，可在抓取配置中通过 `authorization.type: Bearer` 和只读挂载的 `authorization.credentials_file` 提供。
+根目录 Compose 和 `run-image.sh` 的端口都只绑定 `127.0.0.1`（脚本可用 `BIND_ADDRESS` 修改，改为其他地址前应先启用鉴权）。对外访问应通过配置 HTTPS 的反向代理；Prometheus 抓取 `/metrics` 需要管理员凭据，可在抓取配置中通过 `authorization.type: Bearer` 和只读挂载的 `authorization.credentials_file` 提供。
+
+跨域访问默认只允许 `localhost`、`127.0.0.1` 页面，控制台和经 Nginx 同源代理的前端不受影响。其他网站直接调用 API 时，在 `KORA_CORS_ORIGINS` 中列出来源，例如 `https://app.example.com`。未启用鉴权时，来自未允许来源的写请求（POST 等）直接返回 403：表单上传、无请求体的 POST 不经过 CORS 预检，必须由服务端按来源拒绝，防止浏览器里打开的其他网页借本机服务写入知识库或触发评测。
 
 ### 数据保存位置
 
@@ -773,6 +823,7 @@ docker compose down
 - 知识库写入锁是进程内锁，多副本同时导入需要另行协调；ChromaDB 的更新和删除不是跨进程原子事务。
 - 重试回执避免已完成聊天重复写入，但无法保证进程崩溃前后的模型调用恰好执行一次。
 - 当前知识库是共享库，用户会话隔离不等于知识库按租户隔离。接入真实业务数据时，应按实际访问范围扩展权限模型。
+- 目前没有接入真实业务的动作工具，二次确认流程由测试中的示例工具验证。接入时业务系统应以草稿 ID 做幂等并提供结果查询，否则 `outcome_unknown` 只能人工核对。控制台和配套前端暂未提供确认按钮，需调用 `/actions` 接口。
 
 <a id="faq"></a>
 
@@ -803,7 +854,8 @@ docker compose down
 ```text
 api/main.py                    HTTP API、应用初始化、CLI 入口
 agents/agent_orchestrator.py    Agent 执行、主辅路由和回复合成
-agents/tools.py                Agent 工具封装
+agents/tools.py                Agent 工具封装（只读 / 动作分类）
+agents/actions.py              高风险动作：规则校验、草稿存储、确认执行
 core/intent_recognizer.py      三路意图识别与领域融合
 core/embedding.py              本地多语言向量模型、集合包装与迁移
 core/llm_utils.py              模型调用、流式累积和辅助模型选择

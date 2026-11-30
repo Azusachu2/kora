@@ -124,70 +124,169 @@ async def test_empty_and_truncated_answers_are_not_recorded_as_complete(services
         assert model.messages.create.await_count == 1
 
 
-@pytest.mark.asyncio
-async def test_unsafe_tool_is_recorded_before_execution_and_not_replayed(services):
-    memory, orch, model, http = services
-    writes = []
+REFUND_SCHEMA = {"type": "object", "properties": {"amount": {"type": "number"}}, "required": ["amount"]}
 
-    async def write(req, args):
-        marker = await memory.get_turn_receipt("u", "c", "one")
-        assert marker["response"]["error_code"] == "tool_outcome_unknown"
-        assert not marker["response"]["retryable"]
-        writes.append(args)
-        return {"success": True}
 
-    orch.set_shared_tools({"write": AgentToolSpec("write", "test", {"type": "object"}, write, retry_safe=False)})
-    model.messages.create.side_effect = [
-        SimpleNamespace(content=[{"type": "tool_use", "id": "w", "name": "write", "input": {}}]),
-        RuntimeError("lost model response"), RuntimeError("fallback down"),
-    ]
-    first = await http.post("/chat", json=body())
-    assert first.status_code == 503 and not first.json()["retryable"]
-    model.messages.create.side_effect = None
-    repeat = await http.post("/chat", json=body())
-    assert repeat.json() == first.json()
-    assert len(writes) == 1 and model.messages.create.await_count == 2
+def refund_tool(handler, **kwargs):
+    return AgentToolSpec("refund", "退款", REFUND_SCHEMA, handler, retry_safe=False,
+                         risk_categories=("money",), **kwargs)
+
+
+def tool_use(amount=30, tool_id="r"):
+    return SimpleNamespace(content=[{"type": "tool_use", "id": tool_id, "name": "refund", "input": {"amount": amount}}])
+
+
+async def draft_keys(memory):
+    return [key async for key in memory._redis.scan_iter("action_draft:act_*")]
 
 
 @pytest.mark.asyncio
-async def test_repeated_write_within_one_model_tool_loop_executes_once(services):
+async def test_high_risk_tool_only_drafts_until_owner_confirms_once(services):
     memory, orch, model, http = services
-    write = AsyncMock(return_value={"success": True})
-    orch.set_shared_tools({"write": AgentToolSpec("write", "test", {"type": "object"}, write, retry_safe=False)})
-    model.messages.create.side_effect = [
-        SimpleNamespace(content=[{"type": "tool_use", "id": "w1", "name": "write", "input": {}}]),
-        SimpleNamespace(content=[{"type": "tool_use", "id": "w2", "name": "write", "input": {}}]),
-        text_response("已处理"),
-    ]
+    seen = []
+
+    async def refund(req, args):
+        seen.append((req.idempotency_key, args))
+        return {"success": True, "refund_id": "r-1"}
+
+    orch.set_shared_tools({"refund": refund_tool(refund)})
+    model.messages.create.side_effect = [tool_use(), text_response("已生成退款草稿，请确认")]
+    chat = await http.post("/chat", json=body())
+    assert chat.status_code == 200 and not seen
+    pending = chat.json()["pending_actions"]
+    assert len(pending) == 1 and pending[0]["status"] == "pending" and pending[0]["risk_categories"] == ["money"]
+    assert "待确认，尚未执行" in chat.json()["response"]
+    draft_id = pending[0]["draft_id"]
+    trace = await memory.get_trace(chat.json()["request_id"])
+    assert trace["tool_calls"][0]["action_draft_id"] == draft_id and trace["tool_calls"][0]["requires_confirmation"]
+
+    assert (await http.get(f"/actions/{draft_id}", params={"user_id": "u"})).json()["status"] == "pending"
+    assert (await http.post(f"/actions/{draft_id}/confirm", json={"user_id": "intruder"})).status_code == 404
+    assert (await http.get(f"/actions/{draft_id}", params={"user_id": "intruder"})).status_code == 404
+    assert not seen
+
+    confirmed = await http.post(f"/actions/{draft_id}/confirm", json={"user_id": "u"})
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "executed"
+    assert confirmed.json()["result"]["refund_id"] == "r-1"
+    assert seen == [(draft_id, {"amount": 30})]
+    again = await http.post(f"/actions/{draft_id}/confirm", json={"user_id": "u"})
+    assert again.status_code == 409 and len(seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_draft_within_one_model_tool_loop_is_refused(services):
+    memory, orch, model, http = services
+    refund = AsyncMock(return_value={"success": True})
+    orch.set_shared_tools({"refund": refund_tool(refund)})
+    model.messages.create.side_effect = [tool_use(tool_id="r1"), tool_use(tool_id="r2"), text_response("请确认")]
     response = await http.post("/chat", json=body())
-    assert response.status_code == 200 and write.await_count == 1
+    assert response.status_code == 200 and refund.await_count == 0
+    assert len(response.json()["pending_actions"]) == 1
     trace = await memory.get_trace(response.json()["request_id"])
     assert trace["tool_calls"][1]["success"] is False
 
 
 @pytest.mark.asyncio
-async def test_unsafe_tool_timeout_preserves_non_replayable_receipt(services, monkeypatch):
+async def test_chat_timeout_retry_reuses_pending_draft_without_executing(services, monkeypatch):
     memory, orch, model, http = services
     calls = 0
 
     async def generate(**kwargs):
         nonlocal calls
         calls += 1
-        if calls == 1:
-            return SimpleNamespace(content=[{"type": "tool_use", "id": "w", "name": "write", "input": {}}])
-        await asyncio.Event().wait()
+        if calls in (1, 3):
+            return tool_use()
+        if calls == 2:
+            await asyncio.Event().wait()
+        return text_response("请确认退款")
 
-    write = AsyncMock(return_value={"success": True})
-    orch.set_shared_tools({"write": AgentToolSpec("write", "test", {"type": "object"}, write, retry_safe=False)})
+    refund = AsyncMock(return_value={"success": True})
+    orch.set_shared_tools({"refund": refund_tool(refund)})
     model.messages.create.side_effect = generate
     original_timeout = asyncio.timeout
     monkeypatch.setattr(api.asyncio, "timeout", lambda seconds: original_timeout(.2))
     first = await http.post("/chat", json=body())
     assert first.status_code == 504
+    monkeypatch.setattr(api.asyncio, "timeout", original_timeout)
     repeat = await http.post("/chat", json=body())
-    assert repeat.status_code == 503 and not repeat.json()["retryable"]
-    assert write.await_count == 1 and calls == 2
-    assert await memory._redis.llen(memory._wm_key("u", "c")) == 0
+    assert repeat.status_code == 200 and refund.await_count == 0
+    keys = await draft_keys(memory)
+    assert len(keys) == 1 and keys[0].endswith(repeat.json()["pending_actions"][0]["draft_id"])
+
+
+@pytest.mark.asyncio
+async def test_rules_block_high_risk_tool_before_any_draft(services, monkeypatch):
+    memory, orch, model, http = services
+    monkeypatch.setenv("KORA_ACTION_MAX_AMOUNT", "100")
+    refund, grant, lookup = (AsyncMock(return_value={"success": True}) for _ in range(3))
+    orch.set_shared_tools({
+        "refund": refund_tool(refund),
+        "grant": AgentToolSpec("grant", "授权", {"type": "object"}, grant, retry_safe=False, risk_categories=("permission",)),
+        # 只读工具同样在调用前执行自定义规则。
+        "lookup": AgentToolSpec("lookup", "查询", {"type": "object"}, lookup, retry_safe=True,
+                                rules=(lambda ctx, args: "禁止查询其他用户数据" if args.get("user") != ctx.user_id else None,)),
+    })
+    model.messages.create.side_effect = [
+        tool_use(amount=500),
+        SimpleNamespace(content=[
+            {"type": "tool_use", "id": "g", "name": "grant", "input": {}},
+            {"type": "tool_use", "id": "l", "name": "lookup", "input": {"user": "someone-else"}},
+        ]),
+        text_response("需要人工审核"),
+    ]
+    response = await http.post("/chat", json=body())
+    assert response.status_code == 200 and response.json()["pending_actions"] == []
+    calls = (await memory.get_trace(response.json()["request_id"]))["tool_calls"]
+    assert "超过自动处理上限" in calls[0]["error"] and "管理员" in calls[1]["error"]
+    assert "禁止查询其他用户数据" in calls[2]["error"]
+    assert not await draft_keys(memory) and refund.await_count == grant.await_count == lookup.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_rejected_or_redefined_draft_never_executes_and_unknown_outcome_is_final(services):
+    memory, orch, model, http = services
+    refund = AsyncMock(side_effect=RuntimeError("gateway timeout"))
+    orch.set_shared_tools({"refund": refund_tool(refund)})
+
+    async def draft(amount, request_id):
+        model.messages.create.side_effect = [tool_use(amount), text_response("请确认")]
+        reply = await http.post("/chat", json=body(request_id=request_id))
+        return reply.json()["pending_actions"][0]["draft_id"]
+
+    rejected = await draft(10, "r1")
+    assert (await http.post(f"/actions/{rejected}/reject", json={"user_id": "u"})).json()["status"] == "rejected"
+    assert (await http.post(f"/actions/{rejected}/confirm", json={"user_id": "u"})).status_code == 409
+
+    redefined = await draft(20, "r2")
+    orch.set_shared_tools({"refund": AgentToolSpec("refund", "退款", {"type": "object"}, refund,
+                                                   retry_safe=False, risk_categories=("money",))})
+    assert (await http.post(f"/actions/{redefined}/confirm", json={"user_id": "u"})).status_code == 409
+    assert refund.await_count == 0
+
+    orch.set_shared_tools({"refund": refund_tool(refund)})
+    unknown = await draft(30, "r3")
+    outcome = await http.post(f"/actions/{unknown}/confirm", json={"user_id": "u"})
+    assert outcome.status_code == 200 and outcome.json()["status"] == "outcome_unknown"
+    assert (await http.post(f"/actions/{unknown}/confirm", json={"user_id": "u"})).status_code == 409
+    assert refund.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_authenticated_draft_is_bound_to_token_identity(services, monkeypatch):
+    memory, orch, model, http = services
+    tokens = {"a" * 24: {"user_id": "alice", "role": "user"}, "b" * 24: {"user_id": "bob", "role": "user"}}
+    monkeypatch.setenv("KORA_API_TOKENS", json.dumps(tokens))
+    alice, bob = ({"Authorization": "Bearer " + t} for t in tokens)
+    refund = AsyncMock(return_value={"success": True})
+    orch.set_shared_tools({"refund": refund_tool(refund)})
+    model.messages.create.side_effect = [tool_use(), text_response("请确认")]
+    chat = await http.post("/chat", json={**body(), "user_id": "bob"}, headers=alice)
+    draft_id = chat.json()["pending_actions"][0]["draft_id"]
+    # Bob 的 Token 即使在请求体中自称 alice 也不能确认 Alice 的草稿。
+    assert (await http.post(f"/actions/{draft_id}/confirm", json={"user_id": "alice"}, headers=bob)).status_code == 404
+    assert (await http.post(f"/actions/{draft_id}/confirm", json={})).status_code == 401
+    assert refund.await_count == 0
+    assert (await http.post(f"/actions/{draft_id}/confirm", json={}, headers=alice)).json()["status"] == "executed"
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, TYPE_CHECKING, Union, Tuple
 
+from agents.actions import MODIFY, RISK_CATEGORIES, ActionRule
+
 if TYPE_CHECKING:
     from agents.agent_orchestrator import Request
 
@@ -30,7 +32,12 @@ AgentToolHandler = Callable[["Request", Dict[str, Any]], Union[Any, Awaitable[An
 
 @dataclass(frozen=True)
 class AgentToolSpec:
-    """Agent 可见工具的定义和执行函数。"""
+    """Agent 可见工具的定义和执行函数。
+
+    retry_safe=False 的工具是动作工具，必须至少有一个风险类别（未声明时记为 modify），
+    Agent 调用时只生成待确认草稿，用户确认后才执行，见 agents/actions.py。
+    rules 在调用前校验参数，返回字符串即拒绝。
+    """
 
     name: str
     description: str
@@ -38,6 +45,20 @@ class AgentToolSpec:
     handler: AgentToolHandler
     allowed_agents: Optional[Tuple[str, ...]] = None
     retry_safe: bool = True
+    risk_categories: Tuple[str, ...] = ()
+    rules: Tuple[ActionRule, ...] = ()
+
+    def __post_init__(self):
+        categories = tuple(dict.fromkeys(self.risk_categories))
+        unknown = set(categories) - RISK_CATEGORIES
+        if unknown:
+            raise ValueError(f"工具 {self.name} 含未知风险类别: {sorted(unknown)}")
+        if categories and self.retry_safe:
+            raise ValueError(f"工具 {self.name} 声明了风险类别，不能标记为 retry_safe=True")
+        if not self.retry_safe and not categories:
+            categories = (MODIFY,)
+        object.__setattr__(self, "risk_categories", categories)
+        object.__setattr__(self, "rules", tuple(self.rules))
 
 
 def make_tool(
@@ -46,8 +67,18 @@ def make_tool(
     properties: Dict[str, Any],
     handler: AgentToolHandler,
     required: Optional[List[str]] = None,
+    *,
+    retry_safe: bool,
+    allowed_agents: Optional[Tuple[str, ...]] = None,
+    risk_categories: Tuple[str, ...] = (),
+    rules: Tuple[ActionRule, ...] = (),
 ) -> AgentToolSpec:
-    """创建带 JSON Schema 的 Agent 工具。"""
+    """创建带 JSON Schema 的 Agent 工具。
+
+    retry_safe 必须显式声明：只读查询/纯计算工具传 True；
+    会修改外部数据的动作工具传 False，并用 risk_categories 标明资金、权限、通知、
+    生产环境、删除或修改。动作工具只会生成待确认草稿，用户确认后才执行。
+    """
     return AgentToolSpec(
         name=name,
         description=description,
@@ -58,6 +89,10 @@ def make_tool(
             "additionalProperties": False,
         },
         handler=handler,
+        allowed_agents=allowed_agents,
+        retry_safe=retry_safe,
+        risk_categories=tuple(risk_categories),
+        rules=tuple(rules),
     )
 
 
@@ -221,6 +256,7 @@ def build_shared_rag_tools(tool_manager: Any) -> Dict[str, AgentToolSpec]:
             },
             search_knowledge_base,
             required=["query"],
+            retry_safe=True,
         )
     }
 
@@ -232,12 +268,14 @@ def general_tools() -> Dict[str, AgentToolSpec]:
             "查看当前请求的意图、紧急度、实体和上下文可用性；不查询外部业务系统。",
             {"focus": {"type": "string", "description": "希望关注的业务方向"}},
             inspect_request_context,
+            retry_safe=True,
         ),
         "suggest_required_fields": make_tool(
             "suggest_required_fields",
             "根据当前意图建议下一轮只需向用户补充的字段。",
             {},
             suggest_required_fields,
+            retry_safe=True,
         ),
     }
 
@@ -250,6 +288,7 @@ def technical_tools() -> Dict[str, AgentToolSpec]:
             {"error_code": {"type": "string", "description": "例如 401、403、500"}},
             lookup_error_code,
             required=["error_code"],
+            retry_safe=True,
         ),
         "build_diagnostic_plan": make_tool(
             "build_diagnostic_plan",
@@ -260,6 +299,7 @@ def technical_tools() -> Dict[str, AgentToolSpec]:
             },
             build_diagnostic_plan,
             required=["environment", "reproduced"],
+            retry_safe=True,
         ),
     }
 
@@ -271,6 +311,7 @@ def billing_tools() -> Dict[str, AgentToolSpec]:
             "检查账单核验字段是否齐全；不连接订单、支付或退款系统。",
             {"payment_channel": {"type": "string", "description": "支付渠道，例如微信、支付宝、银行卡"}},
             check_billing_fields,
+            retry_safe=True,
         ),
         "compare_amounts": make_tool(
             "compare_amounts",
@@ -281,6 +322,7 @@ def billing_tools() -> Dict[str, AgentToolSpec]:
             },
             compare_amounts,
             required=["amount_a", "amount_b"],
+            retry_safe=True,
         ),
     }
 
@@ -292,5 +334,6 @@ def escalation_tools() -> Dict[str, AgentToolSpec]:
             "生成交给人工客服的结构化交接摘要，不会创建真实工单。",
             {"reason": {"type": "string", "description": "需要升级的原因"}},
             create_handoff_summary,
+            retry_safe=True,
         ),
     }

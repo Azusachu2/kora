@@ -156,7 +156,8 @@ async def test_text_before_a_tool_call_is_discarded_and_signature_is_sent_back()
     client = streaming_client(message_events(("thinking", "SIG"), ("text", "我先查一下"), ("tool", "lookup", {"q": "a"}), stop="tool_use"),
                               message_events(("text", "审核通过后", "三到五天到账")))
     agent = GeneralAgent(client, "m")
-    agent.set_shared_tools({"lookup": make_tool("lookup", "d", {"q": {"type": "string"}}, lambda req, args: {"success": True})})
+    agent.set_shared_tools({"lookup": make_tool("lookup", "d", {"q": {"type": "string"}}, lambda req, args: {"success": True},
+                                                retry_safe=True)})
     emitter = Emitter()
     response = await run_agent(agent, emitter)
     events, text = drain(emitter)
@@ -210,7 +211,9 @@ async def test_composer_failure_replaces_partial_text(services):  # noqa: F811
 # ── 出口 ──────────────────────────────────────────────────────────────────────
 
 def test_finish_guarantees_the_visible_text_equals_the_stored_reply():
-    for streamed, final, resets in ((["  你好", "\n"], "你好", 0), (["错误的前半句"], "正确回复", 1), ([], "固定话术", 0)):
+    cases = ((["  你好", "\n"], "你好", 0), (["错误的前半句"], "正确回复", 1), ([], "固定话术", 0),
+             (["已生成草稿"], "已生成草稿\n\n【待确认，尚未执行】", 0))
+    for streamed, final, resets in cases:
         emitter = Emitter()
         for piece in streamed:
             emitter.delta(piece)

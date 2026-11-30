@@ -30,6 +30,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from anthropic import AsyncAnthropic
 
+from agents.actions import (
+    RuleContext,
+    check_rules,
+    pending_notice,
+    public_view,
+    requires_confirmation,
+    unique_drafts,
+)
 from agents.tools import (
     AgentToolSpec,
     build_shared_rag_tools,
@@ -199,9 +207,15 @@ class Request:
     intent_confidence: float = 1.0
     request_id:  str = field(default_factory=lambda: str(uuid.uuid4()))
     tool_attempts: List[Dict[str, Any]] = field(default_factory=list)
-    before_unsafe_tool: Any = field(default=None, repr=False)
     unsafe_tool_calls: set = field(default_factory=set, repr=False)
     conversation_state: Optional[Dict[str, Any]] = None
+    # 已鉴权调用方的角色（user/admin）；未启用鉴权时为 None，管理员类动作一律拒绝。
+    actor_role: Optional[str] = None
+    # 入口注入的草稿创建函数 async (agent_type, spec, args) -> draft；为空时高风险工具直接拒绝。
+    create_action_draft: Any = field(default=None, repr=False)
+    action_drafts: List[Dict[str, Any]] = field(default_factory=list)
+    # 用户确认执行时为草稿 ID，业务系统可作为幂等键。
+    idempotency_key: Optional[str] = None
     language: str = ""                                      # zh / en，默认按消息判断
     knowledge: Optional[List[Dict[str, Any]]] = None        # 预取的知识库片段；None 表示没有预取
     prefetch_traces: List[Dict[str, Any]] = field(default_factory=list)
@@ -229,6 +243,7 @@ class OrchestratorResult:
     status: str = "success"
     retryable: bool = False
     error_code: Optional[str] = None
+    pending_actions: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -406,6 +421,8 @@ class BaseAgent:
                     call_success = True
                     result_success: Optional[bool] = None
                     error_text = ""
+                    draft_id: Optional[str] = None
+                    high_risk = spec is not None and requires_confirmation(spec)
                     if spec is None:
                         call_success = False
                         result: Any = {"success": False, "error": f"工具不在 {self.agent_type.value} Agent 白名单中"}
@@ -413,20 +430,38 @@ class BaseAgent:
                     else:
                         try:
                             self._validate_tool_input(spec, args)
-                            if not spec.retry_safe:
+                            # 调用前规则校验：不通过时既不执行也不生成草稿。
+                            violations = check_rules(spec, args, RuleContext(
+                                user_id=req.user_id, role=req.actor_role, agent_type=self.agent_type.value,
+                                phase="draft", drafts_in_request=len(unique_drafts(req.action_drafts))))
+                            if violations:
+                                raise ValueError("规则校验未通过：" + "；".join(violations))
+                            if high_risk:
                                 operation = json.dumps([name, args], sort_keys=True, ensure_ascii=True)
                                 if operation in req.unsafe_tool_calls:
-                                    raise ValueError("同一请求不能重复执行相同的副作用工具操作，请先核验结果")
+                                    raise ValueError("同一请求不能重复生成相同的动作草稿")
+                                if req.create_action_draft is None:
+                                    raise ValueError("高风险动作需要用户二次确认，当前入口不支持确认流程，未执行")
                                 req.unsafe_tool_calls.add(operation)
-                            req.tool_attempts.append({"tool_name": name, "retry_safe": spec.retry_safe})
-                            if not spec.retry_safe and req.before_unsafe_tool is not None:
-                                await req.before_unsafe_tool(name)
-                            result = spec.handler(req, args)
-                            if inspect.isawaitable(result):
-                                result = await result
-                            tools_used.append(name)
-                            if isinstance(result, dict) and "success" in result:
-                                result_success = bool(result.get("success"))
+                                # 只生成草稿，handler 不会被调用；用户确认后由 /actions 接口执行。
+                                req.tool_attempts.append({"tool_name": name, "retry_safe": True, "draft": True})
+                                draft = public_view(await req.create_action_draft(self.agent_type.value, spec, dict(args)))
+                                req.action_drafts.append(draft)
+                                draft_id = draft["draft_id"]
+                                result = {
+                                    "success": True, "executed": False, "status": "pending_confirmation",
+                                    "draft_id": draft_id, "summary": draft["summary"],
+                                    "message": "已生成待确认草稿，操作尚未执行。请告诉用户需要其确认后才会执行，不要声称已经完成。",
+                                }
+                                result_success = True
+                            else:
+                                req.tool_attempts.append({"tool_name": name, "retry_safe": spec.retry_safe})
+                                result = spec.handler(req, args)
+                                if inspect.isawaitable(result):
+                                    result = await result
+                                tools_used.append(name)
+                                if isinstance(result, dict) and "success" in result:
+                                    result_success = bool(result.get("success"))
                         except Exception as ex:
                             call_success = False
                             logger.warning("Agent 工具 %s 执行失败: %s", name, ex)
@@ -455,6 +490,8 @@ class BaseAgent:
                             "mcp_server": result.get("mcp_server") if isinstance(result, dict) else None,
                             "mcp_tool": result.get("mcp_tool") if isinstance(result, dict) else None,
                             "retry_safe": spec.retry_safe if spec else True,
+                            "requires_confirmation": high_risk,
+                            "action_draft_id": draft_id,
                         }
                     )
                     tool_results.append({
@@ -529,6 +566,11 @@ class BaseAgent:
             "只处理本角色负责的事项。用户要求详细说明时再展开，必要的依据、核验条件和处理边界必须保留。"
         )
         prompt = f"{self.system_prompt}{profile_prompt}"
+        if any(requires_confirmation(spec) for spec in self._tools_for(req).values()):
+            prompt += (
+                "\n涉及资金、权限、通知、生产环境、删除或修改的工具只会生成待确认草稿，不会立即执行。"
+                "工具返回 pending_confirmation 时，必须告诉用户操作尚未执行、需要其确认，不得声称已完成。"
+            )
         skill_prompt = self._skill_manager.prompt_for(req.message, self.agent_type.value) if self._skill_manager else ""
         if skill_prompt:
             prompt += f"\n\n[动态 Skills]\n{skill_prompt}"
@@ -901,6 +943,14 @@ class AgentOrchestrator:
             for agent in agents:
                 agent.set_shared_tools(self._shared_tools)
 
+    def resolve_tool(self, agent_type: str, name: str) -> Optional[AgentToolSpec]:
+        """按草稿记录的 Agent 角色查找当前工具规格；角色已不再拥有该工具时返回 None。"""
+        try:
+            agents = self._pool.get(AgentType(agent_type), [])
+        except ValueError:
+            return None
+        return agents[0].get_tools().get(name) if agents else None
+
     def set_knowledge_prefetch(self, search: Any) -> None:
         """设置预取用的检索函数。只做一次快速检索，不应包含模型调用。"""
         self._knowledge_search = search
@@ -1056,9 +1106,10 @@ class AgentOrchestrator:
             logger.warning(f"请求 {req.request_id} 触发升级: urgency={req.urgency}")
             # 生产环境：此处创建工单、通知人工客服
 
+        drafts = unique_drafts(req.action_drafts)
         result = OrchestratorResult(
             request_id=req.request_id,
-            response=response.content,
+            response=response.content + pending_notice(drafts, req.language),
             agent_type=response.agent_type,
             intent=req.intent,
             escalated=escalated,
@@ -1073,6 +1124,7 @@ class AgentOrchestrator:
             status=response.status if response.success else "failed",
             retryable=not response.success and all(attempt.get("retry_safe", False) for attempt in req.tool_attempts),
             error_code=response.error_code if not response.success else None,
+            pending_actions=drafts,
         )
         self._record_tool_trace(result)
         return result
@@ -1104,9 +1156,10 @@ class AgentOrchestrator:
             for response in valid_responses
             for trace in response.tool_traces
         ]
+        drafts = unique_drafts(req.action_drafts)
         result = OrchestratorResult(
             request_id=req.request_id,
-            response=composed.content,
+            response=composed.content + pending_notice(drafts, req.language),
             agent_type=decision.primary_agent,
             intent=req.intent,
             escalated=escalated,
@@ -1124,6 +1177,7 @@ class AgentOrchestrator:
             status=composed.status,
             retryable=composed.status == "failed" and all(attempt.get("retry_safe", False) for attempt in req.tool_attempts),
             error_code="agent_failed" if composed.status == "failed" else None,
+            pending_actions=drafts,
         )
         self._record_tool_trace(result)
         return result
