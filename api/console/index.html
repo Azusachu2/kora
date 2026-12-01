@@ -77,7 +77,8 @@ main { flex:1; min-height:0; display:grid; grid-template-columns:minmax(300px,.9
 .actions .label { margin:8px 2px 2px; }
 .action { border:1px solid #f0d9b5; background:var(--warn-soft); border-radius:10px; padding:8px 10px; margin-top:6px; }
 .action-head { display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-size:12px; color:var(--muted); }
-.action-summary { font-size:12.5px; margin:6px 0 2px; word-break:break-all; color:var(--text); }
+.action-summary { font-size:14px; margin:6px 0 2px; word-break:break-word; color:var(--text); }
+.action-call { font-size:12px; color:var(--muted); word-break:break-all; }
 .action-note { font-size:12.5px; color:var(--muted); margin-top:4px; word-break:break-word; }
 .action-note.bad { color:var(--bad); }
 .action-buttons { display:flex; gap:6px; margin-top:8px; }
@@ -211,7 +212,7 @@ const TEXT = {
        primary:"主", supporting:"辅助", queries:"路查询", results:"条资料", clarify:"先追问澄清", fallback:"降级", scores:"领域得分", reason:"路由依据",
        sources:"三路得分", firstToken:"首字", status:"状态", entitiesFound:"提取的实体", escalated:"已升级人工", unreachable:"连不上 Kora 服务",
        handoff:"固定交接流程，不调用模型。",
-       actionsTitle:"待确认操作（确认后才会执行）", confirmAction:"确认执行", rejectAction:"放弃", validUntil:"有效至",
+       actionsTitle:"待确认操作（确认后才会执行）", confirmAction:"确认执行", rejectAction:"放弃", validUntil:"有效至", actionCall:"实际调用",
        replayAction:"回放只显示对话当时记录的状态，不能操作。",
        actionStatus:{pending:"待确认", executing:"执行中", executed:"已执行", failed:"执行失败", outcome_unknown:"结果未知，请先核验", rejected:"已放弃"},
        risk:{money:"资金", permission:"权限", notification:"通知", production:"生产环境", delete:"删除", modify:"修改"}},
@@ -231,7 +232,7 @@ const TEXT = {
        primary:"primary", supporting:"supporting", queries:"queries", results:"results", clarify:"ask to clarify first", fallback:"fallback", scores:"domain scores", reason:"routing reason",
        sources:"source scores", firstToken:"first token", status:"status", entitiesFound:"entities", escalated:"escalated", unreachable:"Cannot reach Kora",
        handoff:"Fixed handoff, no model call.",
-       actionsTitle:"Pending actions (run only after you confirm)", confirmAction:"Confirm", rejectAction:"Discard", validUntil:"valid until",
+       actionsTitle:"Pending actions (run only after you confirm)", confirmAction:"Confirm", rejectAction:"Discard", validUntil:"valid until", actionCall:"call",
        replayAction:"Replay shows the status recorded at chat time; actions can't be taken here.",
        actionStatus:{pending:"pending", executing:"running", executed:"done", failed:"failed", outcome_unknown:"outcome unknown, check first", rejected:"discarded"},
        risk:{money:"money", permission:"permission", notification:"notification", production:"production", delete:"delete", modify:"modify"}},
@@ -328,7 +329,8 @@ function renderActions(turn) {
     const node = el(`<div class="action" data-draft="${esc(draft.draft_id)}">
       <div class="action-head">${(view.risk_categories || []).map(c => `<span class="chip warn">${esc(t("risk")[c] || c)}</span>`).join("")}
         <span class="chip ${ACTION_CLASS[view.status] ?? ""}">${esc(t("actionStatus")[view.status] || view.status)}</span>${expires}</div>
-      <div class="action-summary mono">${esc(view.summary)}</div>
+      <div class="action-summary">${esc(view.summary)}</div>
+      <div class="action-call mono" title="${esc(t("actionCall"))}">${esc(t("actionCall"))} ${esc(view.tool_name)} · ${esc(formatArgs(view.args))}</div>
       ${view.note ? `<div class="action-note ${view.bad ? "bad" : ""}">${esc(view.note)}</div>` : ""}
       ${open && S.mode === "live" ? `<div class="action-buttons"><button type="button" class="btn primary" data-do="confirm" ${view.busy ? "disabled" : ""}>${esc(t("confirmAction"))}</button>
         <button type="button" class="btn" data-do="reject" ${view.busy ? "disabled" : ""}>${esc(t("rejectAction"))}</button></div>` : ""}
@@ -337,6 +339,11 @@ function renderActions(turn) {
     box.appendChild(node);
   }
   return box;
+}
+
+function formatArgs(args) {
+  const entries = Object.entries(args || {});
+  return entries.length ? entries.map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join(" · ") : "—";
 }
 
 function actionNote(view) {

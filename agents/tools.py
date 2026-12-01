@@ -37,6 +37,9 @@ class AgentToolSpec:
     retry_safe=False 的工具是动作工具，必须至少有一个风险类别（未声明时记为 modify），
     Agent 调用时只生成待确认草稿，用户确认后才执行，见 agents/actions.py。
     rules 在调用前校验参数，返回字符串即拒绝。
+    confirm_text 是给用户看的操作说明模板，按语言提供，例如
+    {"zh": "退款 {amount} 元（订单 {order_id}）", "en": "Refund {amount} for order {order_id}"}；
+    可用参数名、{params}（全部参数）和 {tool} 占位。未提供时显示“工具名（参数）”。
     """
 
     name: str
@@ -47,8 +50,14 @@ class AgentToolSpec:
     retry_safe: bool = True
     risk_categories: Tuple[str, ...] = ()
     rules: Tuple[ActionRule, ...] = ()
+    confirm_text: Optional[Dict[str, str]] = None
 
     def __post_init__(self):
+        if self.confirm_text is not None:
+            if not isinstance(self.confirm_text, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) and v for k, v in self.confirm_text.items()):
+                raise ValueError(f"工具 {self.name} 的 confirm_text 必须是 {{语言: 非空模板}}")
+            object.__setattr__(self, "confirm_text", dict(self.confirm_text))
         categories = tuple(dict.fromkeys(self.risk_categories))
         unknown = set(categories) - RISK_CATEGORIES
         if unknown:
@@ -72,12 +81,14 @@ def make_tool(
     allowed_agents: Optional[Tuple[str, ...]] = None,
     risk_categories: Tuple[str, ...] = (),
     rules: Tuple[ActionRule, ...] = (),
+    confirm_text: Optional[Dict[str, str]] = None,
 ) -> AgentToolSpec:
     """创建带 JSON Schema 的 Agent 工具。
 
     retry_safe 必须显式声明：只读查询/纯计算工具传 True；
     会修改外部数据的动作工具传 False，并用 risk_categories 标明资金、权限、通知、
-    生产环境、删除或修改。动作工具只会生成待确认草稿，用户确认后才执行。
+    生产环境、删除或修改，用 confirm_text 提供给用户看的操作说明。
+    动作工具只会生成待确认草稿，用户确认后才执行。
     """
     return AgentToolSpec(
         name=name,
@@ -93,6 +104,7 @@ def make_tool(
         retry_safe=retry_safe,
         risk_categories=tuple(risk_categories),
         rules=tuple(rules),
+        confirm_text=confirm_text,
     )
 
 

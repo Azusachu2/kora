@@ -86,6 +86,9 @@ async def test_admin_data_needs_an_admin_token_but_the_page_does_not(services, m
     page = await http.get("/console/")
     assert page.status_code == 200 and "Kora Console" in page.text
     assert "http://" not in page.text and "https://" not in page.text          # 不依赖外部资源
+    # 每次加载都向服务端确认版本，升级后不会继续用浏览器缓存的旧页面；未变化时返回 304。
+    assert page.headers["cache-control"] == "no-cache"
+    assert (await http.get("/console/", headers={"If-None-Match": page.headers["etag"]})).status_code == 304
     # 图标随页面一起公开提供，不需要 Token。
     assert 'rel="icon"' in page.text and 'src="logo.png"' in page.text
     for name in ("favicon.png", "logo.png"):
@@ -107,7 +110,9 @@ async def test_console_can_confirm_the_drafts_the_chat_returns(services):  # noq
     model.messages.create.side_effect = [tool_use(), text_response("请确认")]
     draft = (await http.post("/chat", json=body())).json()["pending_actions"][0]
     # 页面读取的字段必须都在接口返回里。
-    assert {"draft_id", "status", "risk_categories", "summary", "expires_at", "result", "error"} <= set(draft)
+    assert {"draft_id", "status", "risk_categories", "summary", "tool_name", "args", "expires_at", "result", "error"} <= set(draft)
+    for key in ("actionCall:",):
+        assert page.count(key) == 2
     done = (await http.post(f"/actions/{draft['draft_id']}/confirm", json={"user_id": "u"})).json()
     assert done["status"] == "executed" and refund.await_count == 1
 

@@ -47,15 +47,17 @@ TEXTS: Dict[str, Dict[str, str]] = {
     },
     "supplement": {"zh": "补充说明：", "en": "Additional information:"},
     # 高风险动作草稿：Agent 只生成草稿，用户确认后才执行。
+    # 回复末尾只说一句人话；草稿 ID、参数由 pending_actions 和界面卡片展示。
     "pending_actions": {
-        "zh": "【待确认，尚未执行】以下操作需要您确认后才会执行：",
-        "en": "[Waiting for your confirmation, not done yet] These actions will only run after you confirm them:",
+        "zh": "【待确认】以下操作还没有执行，需要您确认后才会执行（{minutes} 分钟内有效）：{items}。",
+        "en": "[Needs your confirmation] Not done yet; this will only happen after you confirm (valid for {minutes} min): {items}.",
     },
-    "pending_action_line": {
-        "zh": "- {summary}（草稿 {draft_id}，{minutes} 分钟内有效）",
-        "en": "- {summary} (draft {draft_id}, valid for {minutes} min)",
-    },
-    "action_summary": {"zh": "[{labels}] 调用 {tool}，参数：{args}", "en": "[{labels}] call {tool} with {args}"},
+    "pending_items_separator": {"zh": "；", "en": "; "},
+    # 工具没有提供 confirm_text 时的说明。
+    "action_fallback": {"zh": "{tool}（{params}）", "en": "{tool} ({params})"},
+    "action_params_separator": {"zh": "，", "en": ", "},
+    "action_param": {"zh": "{name}：{value}", "en": "{name}: {value}"},
+    "action_no_params": {"zh": "无参数", "en": "no parameters"},
     "safety_intro": {"zh": "请先确保安全：", "en": "Please make sure you are safe first:"},
     "safety_person": {
         "zh": "如果有人受伤、身体不适，或有起火、冒烟等危险，请先远离危险，"

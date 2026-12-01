@@ -967,8 +967,18 @@ def _console_parts():
 from fastapi.staticfiles import StaticFiles
 from api.admin import build_router
 
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """控制台每次加载都向服务端确认版本（未变化时 304），升级后不会继续用浏览器里的旧页面。"""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 app.include_router(build_router(_console_parts))
-app.mount("/console", StaticFiles(directory=pathlib.Path(__file__).parent / "console", html=True), name="console")
+app.mount("/console", _RevalidatedStaticFiles(directory=pathlib.Path(__file__).parent / "console", html=True), name="console")
 
 
 # ── 交互式 CLI ────────────────────────────────────────────────────────────────

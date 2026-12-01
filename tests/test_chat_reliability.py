@@ -155,8 +155,11 @@ async def test_high_risk_tool_only_drafts_until_owner_confirms_once(services):
     assert chat.status_code == 200 and not seen
     pending = chat.json()["pending_actions"]
     assert len(pending) == 1 and pending[0]["status"] == "pending" and pending[0]["risk_categories"] == ["money"]
-    assert "待确认，尚未执行" in chat.json()["response"]
     draft_id = pending[0]["draft_id"]
+    # 回复正文只说一句人话：不含草稿 ID、JSON 参数。
+    reply = chat.json()["response"]
+    assert "还没有执行" in reply and "refund（amount：30）" in reply
+    assert draft_id not in reply and "{" not in reply
     trace = await memory.get_trace(chat.json()["request_id"])
     assert trace["tool_calls"][0]["action_draft_id"] == draft_id and trace["tool_calls"][0]["requires_confirmation"]
 

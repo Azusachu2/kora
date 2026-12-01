@@ -275,14 +275,20 @@ class StandardMCPClient:
 
             retry_safe = config.read_only or bool(annotations and annotations.readOnlyHint is True and annotations.destructiveHint is not True)
             categories: tuple = ()
+            confirm_text = None
             if not retry_safe:
                 destructive = ("delete",) if annotations is None or annotations.destructiveHint is not False else ()
                 categories = tuple(dict.fromkeys([*config.risk_categories, *destructive])) or ("modify",)
+                # 远端声明了可读标题时，用它作为给用户看的操作说明，参数附在后面。
+                title = getattr(remote, "title", None) or getattr(annotations, "title", None)
+                if isinstance(title, str) and title.strip():
+                    title = title.strip()[:80].replace("{", "{{").replace("}", "}}")
+                    confirm_text = {"zh": title + "（{params}）", "en": title + " ({params})"}
             prefix = "外部 MCP 资料工具（只读）：" if retry_safe else "外部 MCP 动作工具（只生成待确认草稿，用户确认后执行）："
             self._agent_tools[alias] = AgentToolSpec(
                 name=alias, description=prefix + (remote.description or remote.name)[:1500],
                 input_schema=remote.inputSchema, handler=agent_handler, allowed_agents=tuple(config.agents),
-                retry_safe=retry_safe, risk_categories=categories)
+                retry_safe=retry_safe, risk_categories=categories, confirm_text=confirm_text)
         if self._on_change:
             self._on_change()
 

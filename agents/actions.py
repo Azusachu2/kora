@@ -31,8 +31,6 @@ RISK_CATEGORIES = frozenset({MONEY, PERMISSION, NOTIFICATION, PRODUCTION, DELETE
 ADMIN_ONLY = frozenset({PERMISSION, PRODUCTION})
 CATEGORY_LABELS = {MONEY: "资金", PERMISSION: "权限", NOTIFICATION: "通知",
                    PRODUCTION: "生产环境", DELETE: "删除", MODIFY: "修改"}
-CATEGORY_LABELS_EN = {MONEY: "money", PERMISSION: "permission", NOTIFICATION: "notification",
-                      PRODUCTION: "production", DELETE: "delete", MODIFY: "modify"}
 
 MAX_ARGS_CHARS = 8000
 MAX_RESULT_CHARS = 4000
@@ -144,14 +142,36 @@ def tool_fingerprint(spec: Any) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _display_value(value: Any) -> Any:
+    """数字原样保留（模板可写 {amount:.2f}），其余转成不超过 80 字符的文字。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
+def format_params(args: Dict[str, Any], lang: str = language.DEFAULT) -> str:
+    if not args:
+        return language.text("action_no_params", lang)
+    return language.text("action_params_separator", lang).join(
+        language.text("action_param", lang, name=key, value=_display_value(value)) for key, value in args.items())
+
+
 def summarize(spec: Any, args: Dict[str, Any], lang: str = language.DEFAULT) -> str:
-    """由工具名和参数确定性生成摘要，不使用模型文字，避免展示与实际执行不一致。"""
-    if lang == "en":
-        labels = ", ".join(CATEGORY_LABELS_EN[c] for c in spec.risk_categories)
-    else:
-        labels = "、".join(CATEGORY_LABELS[c] for c in spec.risk_categories)
-    text = json.dumps(args, ensure_ascii=False, sort_keys=True)
-    return language.text("action_summary", lang, labels=labels, tool=spec.name, args=text[:500])
+    """由工具定义和参数确定性生成给用户看的说明，不使用模型文字，避免展示与实际执行不一致。
+
+    优先用工具的 confirm_text 模板；没有模板或模板缺少参数时，显示“工具名（参数）”。
+    """
+    values: Dict[str, Any] = {"tool": spec.name, "params": format_params(args, lang)}
+    values.update({key: _display_value(value) for key, value in args.items()})
+    templates = getattr(spec, "confirm_text", None) or {}
+    template = templates.get(lang) or templates.get(language.DEFAULT)
+    if template:
+        try:
+            return template.format_map(values)
+        except (KeyError, IndexError, ValueError, AttributeError):
+            pass
+    return language.text("action_fallback", lang, tool=spec.name, params=values["params"])
 
 
 def public_view(draft: Dict[str, Any]) -> Dict[str, Any]:
@@ -177,11 +197,8 @@ def pending_notice(drafts: List[Dict[str, Any]], lang: str = language.DEFAULT) -
     """附加在回复末尾的固定提示，保证用户看到“尚未执行”，不依赖模型措辞。"""
     if not drafts:
         return ""
-    minutes = max(1, draft_ttl_s() // 60)
-    lines = ["", "", language.text("pending_actions", lang)]
-    lines += [language.text("pending_action_line", lang, summary=d["summary"], draft_id=d["draft_id"], minutes=minutes)
-              for d in drafts]
-    return "\n".join(lines)
+    items = language.text("pending_items_separator", lang).join(d["summary"] for d in drafts)
+    return "\n\n" + language.text("pending_actions", lang, minutes=max(1, draft_ttl_s() // 60), items=items)
 
 
 def unique_drafts(drafts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

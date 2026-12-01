@@ -22,17 +22,29 @@ from tooling.mcp_client import MCPServerConfig, StandardMCPClient
 from tooling.tool_manager import MCPToolManager
 
 
-def test_draft_summary_and_pending_notice_follow_user_language():
+def test_draft_summary_is_readable_and_notice_hides_internal_details():
     from agents import actions
-    spec = AgentToolSpec("refund", "退款", {"type": "object"}, lambda req, args: None,
-                         retry_safe=False, risk_categories=("money",))
-    en = actions.summarize(spec, {"amount": 3}, "en")
-    assert en == '[money] call refund with {"amount": 3}'
-    assert "not done yet" in actions.pending_notice([{"summary": en, "draft_id": "act_x"}], "en")
-    zh = actions.summarize(spec, {"amount": 3}, "zh")
-    assert zh.startswith("[资金] 调用 refund")
-    assert "待确认，尚未执行" in actions.pending_notice([{"summary": zh, "draft_id": "act_x"}], "zh")
+    noop = lambda req, args: None
+    plain = AgentToolSpec("refund", "退款", {"type": "object"}, noop, retry_safe=False, risk_categories=("money",))
+    worded = AgentToolSpec("refund", "退款", {"type": "object"}, noop, retry_safe=False, risk_categories=("money",),
+                           confirm_text={"zh": "退款 {amount:g} 元（订单 {order_id}）", "en": "Refund {amount:g} for order {order_id}"})
+    args = {"amount": 30.0, "order_id": "A1"}
+    assert actions.summarize(worded, args, "zh") == "退款 30 元（订单 A1）"
+    assert actions.summarize(worded, args, "en") == "Refund 30 for order A1"
+    # 没有模板，或模板缺参数时，退回“工具名（参数）”，不出现 JSON 大括号。
+    assert actions.summarize(plain, args, "zh") == "refund（amount：30.0，order_id：A1）"
+    assert actions.summarize(plain, args, "en") == "refund (amount: 30.0, order_id: A1)"
+    assert actions.summarize(worded, {"amount": 5}, "zh") == "refund（amount：5）"
+    assert actions.summarize(plain, {}, "zh") == "refund（无参数）"
+
+    drafts = [{"summary": "退款 30 元（订单 A1）", "draft_id": "act_secret"}, {"summary": "删除收货地址", "draft_id": "act_other"}]
+    zh = actions.pending_notice(drafts, "zh")
+    assert "还没有执行" in zh and "退款 30 元（订单 A1）；删除收货地址" in zh and "act_" not in zh
+    en = actions.pending_notice(drafts[:1], "en")
+    assert "Not done yet" in en and "act_" not in en
     assert actions.pending_notice([], "en") == ""
+    with pytest.raises(ValueError):
+        AgentToolSpec("w", "d", {"type": "object"}, noop, retry_safe=False, confirm_text={"zh": ""})
 
 
 def test_action_spec_must_carry_a_risk_category_and_cannot_be_retry_safe():
