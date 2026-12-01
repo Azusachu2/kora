@@ -57,6 +57,8 @@ Kora 是面向客服场景的多 Agent 应用，提供通用咨询、技术支�
 | 动态 Skills | 从 Markdown 文件加载业务规范，根据 Agent 和关键词匹配后注入提示词，支持运行时重载。 |
 | 高风险动作二次确认 | 工具分为只读查询和动作两类。每次调用前先做规则校验；涉及资金、权限、通知、生产环境、删除、修改的动作只生成草稿，用户调用确认接口后才执行，且只执行一次。 |
 | 访问边界 | Token 绑定身份与角色；跨域默认只允许本机页面，未启用鉴权时拒绝其他网站的写请求；部署脚本默认只绑定本机端口。 |
+| 执行边界与交付检查 | 工具声明返回字段，失败返回统一错误码；限制模型轮数、单次与单轮工具调用数，同一工具连续失败即停；会话记录目标、缺口和进展；回复前核对“声称完成”与实际执行是否一致。 |
+| 审计 | 高风险动作的生成、确认、执行、拒绝和管理员写操作写入只追加的审计记录。 |
 | 故障处理与追踪 | 工具超时、缓存、熔断；专业 Agent 故障回退；通过请求 ID 查询调用轨迹。 |
 | 评测与监控 | 异步执行意图及对话质量评测；提供在线统计、Prometheus 指标和路由降权恢复机制。 |
 
@@ -244,6 +246,9 @@ docker compose --env-file ../Kora/.env up -d --build
 | `KORA_ACTION_DRAFT_TTL_S` | 高风险动作草稿的有效期，默认 900 秒。 |
 | `KORA_ACTION_MAX_AMOUNT` | 资金类动作单笔上限，默认 5000；超出时不生成草稿，需人工审核。 |
 | `KORA_ACTION_MAX_DRAFTS_PER_REQUEST` | 一轮对话最多生成的草稿数，默认 3。 |
+| `KORA_AGENT_MAX_ROUNDS` / `KORA_MAX_TOOL_CALLS_PER_RESPONSE` / `KORA_MAX_TOOL_CALLS_PER_TURN` | 单个 Agent 每轮与模型来回次数、单次回复和单轮最多执行的工具数，默认 3 / 4 / 8，见 [Agent 执行边界](#agent-boundaries)。 |
+| `KORA_TOOL_TIMEOUT_S` / `KORA_LLM_MAX_RETRIES` | 异步本地工具超时（默认 20 秒）；模型调用失败时 SDK 自动重试次数（默认 2）。 |
+| `KORA_AUDIT_MAX_EVENTS` | 审计记录 Stream 保留的最多条数，默认 100000，见 [审计记录](#audit)。 |
 
 `APP_ENV` 与 `KORA_ENV` 用途不同：前者控制 `python api/main.py` 的开发热重载，后者控制生产鉴权要求。Docker 镜像通过 Uvicorn 启动，监听地址和端口由镜像命令指定；修改 `API_HOST`、`API_PORT` 不会改变 Compose 的端口映射。
 
@@ -506,6 +511,48 @@ curl http://localhost:8000/actions/<draft_id> -H 'Authorization: Bearer <用户T
 确认接口依次核对草稿归属（只能确认自己的草稿，其他人的返回 404）、状态和有效期、工具定义是否变化，按当前 Token 角色再次校验规则，用 Redis `SET NX` 保证确认和拒绝只成功一次，执行前先写入 `executing`。结果为 `executed`、`failed` 或 `outcome_unknown`：`outcome_unknown` 表示外部系统可能已经处理，需要先核验，不能再次确认。处理过的草稿保留 7 天。业务 handler 收到的 `req.idempotency_key` 是草稿 ID，可作为业务幂等键。
 
 确认只能通过独立接口完成，在对话里回复“确认”不会执行，Agent 也没有确认工具，避免模型被注入的指令替用户确认。CLI 和评测入口没有确认通道，高风险工具在那里直接被拒绝。未启用鉴权时，请求体里的 `user_id` 用来标识草稿归属，仅适合本机开发。
+
+确认、拒绝、执行结果和被拒原因都写入审计记录（见下文“审计记录”）。确认请求的审计写入失败时不执行动作，返回 503，保证不会有无记录的执行。
+
+<a id="agent-boundaries"></a>
+
+### Agent 执行边界
+
+**工具契约。** 每个工具声明参数（JSON Schema，禁止多余字段）和返回字段（`returns`，附在发给模型的工具描述里）。失败时统一返回 `{"success": false, "error_code": ..., "error": ...}`，错误码定义在 `agents/tools.py` 的 `TOOL_ERROR_CODES`：
+
+| error_code | 含义 | 模型应如何处理 |
+|---|---|---|
+| `invalid_args` | 参数不符合 Schema 或工具要求 | 修正参数后可再试一次 |
+| `not_allowed` / `rule_violation` / `duplicate` / `confirmation_unavailable` | 不在白名单、规则不通过、重复动作、没有确认通道 | 不再调用，按 `error` 说明边界 |
+| `limit_exceeded` / `repeated_failure` | 超过调用上限、同一工具已连续失败两次 | 不再调用，根据已有信息回答 |
+| `timeout` / `upstream_error` / `circuit_open` / `unavailable` | 超时、外部失败、熔断、依赖不可用 | 说明暂时无法查询，不编造结果 |
+| `not_found` / `tool_error` | 工具不存在、工具返回失败但未细分 | 不再调用 |
+
+轨迹中每次工具调用都记录 `error_code`。
+
+**执行上限。** 单个 Agent 每轮最多与模型来回 `KORA_AGENT_MAX_ROUNDS`（默认 3）次；单次模型回复最多执行 `KORA_MAX_TOOL_CALLS_PER_RESPONSE`（默认 4）个工具，一轮最多 `KORA_MAX_TOOL_CALLS_PER_TURN`（默认 8）个，超出的不执行并返回 `limit_exceeded`；同一工具失败两次后不再执行。异步本地工具超时 `KORA_TOOL_TIMEOUT_S`（默认 20 秒），知识库与外部 MCP 工具另有 25–30 秒超时和熔断；需要 I/O 的工具 handler 必须写成 async。模型调用超时见上文配置，失败时由 SDK 自动重试 `KORA_LLM_MAX_RETRIES`（默认 2）次；工具层不自动重试，失败直接返回错误码由模型处理。整轮对话总预算 50 秒。
+
+**会话状态。** 除业务字段外，Redis 会话状态还记录：`goal`（当前要办的事：意图、领域、起始请求和摘要，换话题或换订单时重置）、`missing`（办这件事还缺的关键字段，目前订单、物流、退款、发票、支付类需要订单号；会放进角色输入包，Agent 一次只问一个）、`progress`（最近 5 轮的意图、状态、用到的工具、错误码和结果）、`last_failure`（最近一次失败、工具出错或回复被更正的请求）。
+
+**交付检查。** 回复发给用户前，用确定性规则检查，不额外调用模型：
+
+- 回复声称“已为您退款 / 提交 / 办理 / 转接”或“已查到”，但本轮没有对应的执行或查询时，在末尾追加一句更正，并在轨迹中记为 `delivery.status=corrected`。
+- 回复给出具体时效、金额，但本轮没有知识库资料或成功的工具结果时，在轨迹中记为 `unverified`（不改回复，依据可能来自之前的轮次）。
+- 记录本轮结果：已回答、等待用户补充、等待确认或失败。
+
+检查结果在调用轨迹的 `delivery` 字段，被更正的次数计入监控事件 `delivery_corrected`。
+
+<a id="audit"></a>
+
+### 审计记录
+
+高风险动作的草稿生成、确认请求、执行结果（`executed` / `failed` / `outcome_unknown`）、拒绝、被拒原因（如他人确认、规则不通过、重复处理），以及管理员接口的写操作（含被拒绝的尝试），都写入只追加的 Redis Stream `audit:events`，同时输出一行 `kora.audit` 结构化日志。Stream 不设过期，按 `KORA_AUDIT_MAX_EVENTS`（默认 10 万条）截断最旧记录；参数和结果中的密码、密钥等字段写入前脱敏。管理员可查看最近的记录：
+
+```bash
+curl "http://localhost:8000/admin/audit?limit=50&event=action." -H "Authorization: Bearer <管理员Token>"
+```
+
+管理员接口的只读请求不记录，避免控制台轮询刷屏；需要长期留存时，采集 `kora.audit` 日志到外部存储。
 
 ### 导入与检索知识库
 
@@ -868,6 +915,7 @@ api/main.py                    HTTP API、应用初始化、CLI 入口
 agents/agent_orchestrator.py    Agent 执行、主辅路由和回复合成
 agents/tools.py                Agent 工具封装（只读 / 动作分类）
 agents/actions.py              高风险动作：规则校验、草稿存储、确认执行
+agents/delivery.py             交付检查：完成性声明、证据和目标状态
 core/intent_recognizer.py      三路意图识别与领域融合
 core/embedding.py              本地多语言向量模型、集合包装与迁移
 core/llm_utils.py              模型调用、流式累积和辅助模型选择
@@ -878,6 +926,8 @@ api/console/                   控制台页面（单文件，无外部依赖）
 core/intent_embedding.py       意图向量：在线、本地模型与 n-gram 降级
 core/skill_loader.py           Skills 加载和匹配
 core/access.py                 API 身份与角色校验
+core/audit.py                  只追加的审计记录（Redis Stream + 结构化日志）
+core/conversation_state.py     会话状态：业务字段、目标、缺口、进展
 memory/conversation_memory.py  Redis / ChromaDB 分层记忆
 tooling/                       工具执行与标准 MCP
   tool_manager.py              缓存、超时、熔断、参数校验

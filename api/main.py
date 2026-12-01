@@ -311,14 +311,21 @@ async def access_control(request: HTTPRequest, call_next):
         return JSONResponse({"detail": "未启用鉴权时拒绝来自其他网站的写请求；如需允许请配置 KORA_CORS_ORIGINS"},
                             status_code=403)
     # 控制台页面本身不含数据，数据接口仍按管理员鉴权。
-    public = request.url.path == "/health" or request.url.path == "/console" or request.url.path.startswith("/console/")
+    path = request.url.path
+    public = path == "/health" or path == "/console" or path.startswith("/console/")
+    # /actions/ 下的草稿接口对普通用户开放，归属由 ActionService 按 Token 身份校验。
+    reader = path in {"/chat", "/chat/stream", "/search", "/knowledge/stats", "/skills", "/mcp", "/mcp/"} \
+        or path.startswith("/actions/") or path.startswith("/mcp/")
+    # 管理员接口的写操作（含被拒绝的尝试）写审计记录；只读请求不记，避免控制台轮询刷屏。
+    audited = not public and not reader and request.method not in ("GET", "HEAD", "OPTIONS")
     if account is not None and not public and request.method != "OPTIONS":
         if not account:
+            if audited:
+                await _audit_admin(request, 401, account)
             return JSONResponse({"detail": "需要有效 Bearer Token"}, status_code=401)
-        # /actions/ 下的草稿接口对普通用户开放，归属由 ActionService 按 Token 身份校验。
-        reader = request.url.path in {"/chat", "/chat/stream", "/search", "/knowledge/stats", "/skills", "/mcp", "/mcp/"} \
-            or request.url.path.startswith("/actions/")
         if not reader and account["role"] != "admin":
+            if audited:
+                await _audit_admin(request, 403, account)
             return JSONResponse({"detail": "该接口需要管理员权限"}, status_code=403)
     # 流式对话在响应头发出后才真正执行，由 _stream_turn 自己计时。
     is_chat = request.url.path == "/chat" and request.method == "POST"
@@ -331,7 +338,32 @@ async def access_control(request: HTTPRequest, call_next):
         elapsed = (time.monotonic() - started) * 1000
         response.headers["Server-Timing"] = f"chat;dur={elapsed:.1f}"
         _observe_chat(response.status_code, elapsed)
+    if audited:
+        await _audit_admin(request, response.status_code, account)
     return response
+
+
+def _audit_log():
+    redis = getattr(_memory, "_redis", None) if _memory is not None else None
+    if redis is None:
+        return None
+    from core.audit import AuditLog
+    return AuditLog(redis)
+
+
+async def _audit_admin(request: HTTPRequest, status: int, account) -> None:
+    """管理员接口写操作的审计；记录失败只打日志，不影响接口本身。"""
+    audit = _audit_log()
+    if audit is None:
+        return
+    try:
+        await audit.record("admin.request", method=request.method, path=request.url.path, status=status,
+                           user_id=(account or {}).get("user_id") if account else None,
+                           role=(account or {}).get("role") if account else None,
+                           auth="token" if account is not None else "disabled",
+                           client=request.client.host if request.client else None)
+    except Exception:
+        logger.exception("管理员操作审计失败")
 
 
 def _count_request() -> None:
@@ -544,13 +576,13 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None, role: O
             )
 
             from agents.actions import ActionDraftStore
-            drafts = ActionDraftStore(_memory._redis)
+            drafts = ActionDraftStore(_memory._redis, audit=_audit_log())
 
             async def create_action_draft(agent_type, spec, args):
                 # 高风险工具只落草稿，不执行；确认走独立的 /actions 接口。
                 return await drafts.create(user_id=req.user_id, conv_id=conv_id, request_id=orch_req.request_id,
                                            agent_type=agent_type, spec=spec, args=args, entities=orch_req.entities,
-                                           lang=orch_req.language)
+                                           lang=orch_req.language, actor_role=role)
             orch_req.create_action_draft = create_action_draft
 
             # 3. 执行
@@ -608,7 +640,17 @@ def _action_service():
     if _memory is None or _orchestrator is None:
         raise HTTPException(503, "服务未就绪")
     from agents.actions import ActionDraftStore, ActionService
-    return ActionService(ActionDraftStore(_memory._redis), _orchestrator.resolve_tool)
+    audit = _audit_log()
+    return ActionService(ActionDraftStore(_memory._redis, audit=audit), _orchestrator.resolve_tool, audit=audit)
+
+
+@app.get("/admin/audit", tags=["Audit"])
+async def audit_events(limit: int = Query(default=50, ge=1, le=500), event: Optional[str] = None):
+    """最近的审计事件（新的在前），仅管理员可看；event 按前缀过滤，例如 action. 或 admin.。"""
+    audit = _audit_log()
+    if audit is None:
+        raise HTTPException(503, "服务未就绪")
+    return {"items": await audit.recent(limit, event)}
 
 
 def _action_actor(http_request: HTTPRequest, fallback_user_id: str):

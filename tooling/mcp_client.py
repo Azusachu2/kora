@@ -138,6 +138,7 @@ class StandardMCPClient:
             async def handler(req, args, alias=alias, server=server, name=name):
                 response = await manager.call(alias, args, context={"user_id": req.user_id})
                 return {"success": response.success, "data": response.data, "error": response.error,
+                        **({"error_code": response.error_code or "upstream_error"} if not response.success else {}),
                         "cached": response.cached, "source": "external_mcp", "mcp_server": server, "mcp_tool": name}
             result[alias] = replace(spec, handler=handler)
         return result
@@ -271,7 +272,18 @@ class StandardMCPClient:
             async def agent_handler(req, args, tool_name=alias, server=config.name, name=remote.name):
                 result = await self.manager.call(tool_name, args, context={"user_id": req.user_id})
                 return {"success": result.success, "data": result.data, "error": result.error,
+                        **({"error_code": result.error_code or "upstream_error"} if not result.success else {}),
                         "cached": result.cached, "source": "external_mcp", "mcp_server": server, "mcp_tool": name}
+
+            # 远端声明了 outputSchema 时，把字段说明附给模型；结果统一包在 data.structured 中。
+            output_schema = getattr(remote, "outputSchema", None)
+            fields = (output_schema or {}).get("properties") if isinstance(output_schema, dict) else None
+            returns = {"data.structured": "远端返回的结构化结果", "data.content": "远端返回的文本或资源片段",
+                       "data.truncated": "结果是否因超长被截断"}
+            if isinstance(fields, dict) and fields:
+                returns["data.structured"] = "字段：" + "，".join(
+                    f"{key}（{str(value.get('description') or value.get('type') or '')[:40]}）" if isinstance(value, dict) else key
+                    for key, value in list(fields.items())[:12])
 
             retry_safe = config.read_only or bool(annotations and annotations.readOnlyHint is True and annotations.destructiveHint is not True)
             categories: tuple = ()
@@ -288,7 +300,7 @@ class StandardMCPClient:
             self._agent_tools[alias] = AgentToolSpec(
                 name=alias, description=prefix + (remote.description or remote.name)[:1500],
                 input_schema=remote.inputSchema, handler=agent_handler, allowed_agents=tuple(config.agents),
-                retry_safe=retry_safe, risk_categories=categories, confirm_text=confirm_text)
+                retry_safe=retry_safe, risk_categories=categories, confirm_text=confirm_text, returns=returns)
         if self._on_change:
             self._on_change()
 

@@ -53,6 +53,12 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "en": "[Needs your confirmation] Not done yet; this will only happen after you confirm (valid for {minutes} min): {items}.",
     },
     "pending_items_separator": {"zh": "；", "en": "; "},
+    # 交付检查：回复声称完成了本轮并未执行的操作时，追加的更正。
+    "delivery_correction": {
+        "zh": "【更正】上面提到的“{claims}”本轮并没有实际执行，请以实际处理结果为准。",
+        "en": "[Correction] \"{claims}\" above was not actually carried out in this conversation; please rely on the actual result.",
+    },
+    "delivery_claim_separator": {"zh": "”“", "en": "\", \""},
     # 工具没有提供 confirm_text 时的说明。
     "action_fallback": {"zh": "{tool}（{params}）", "en": "{tool} ({params})"},
     "action_params_separator": {"zh": "，", "en": ", "},

@@ -18,6 +18,14 @@ def fast_model(default: str) -> str:
     return os.getenv("KORA_FAST_MODEL", "").strip() or default
 
 
+def llm_max_retries() -> int:
+    """模型调用失败（连接错误、429、5xx）时 SDK 的自动重试次数，默认 2；每次调用仍受各自超时限制。"""
+    try:
+        return max(0, min(5, int(os.getenv("KORA_LLM_MAX_RETRIES", "2"))))
+    except ValueError:
+        return 2
+
+
 def _request(client: Any, effort: str, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Adapt one request to the model and provider; the caller's dict is not modified.
 

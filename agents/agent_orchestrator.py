@@ -40,16 +40,19 @@ from agents.actions import (
 )
 from agents.tools import (
     AgentToolSpec,
+    ToolCallError,
     build_shared_rag_tools,
     billing_tools,
     escalation_tools,
     general_tools,
     technical_tools,
+    tool_definition,
 )
 from core import language
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
-from core.llm_utils import create_message, extract_text_content, fast_model, stream_message
-from core.performance import measure_stage, offset_ms
+from core.llm_utils import create_message, extract_text_content, fast_model, llm_max_retries, stream_message
+from agents.delivery import check_delivery
+from core.performance import measure_stage, offset_ms, record_event
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +115,25 @@ def _env_int(name: str, default: int) -> int:
     except (TypeError, ValueError):
         logger.warning("忽略非法整数配置 %s=%r", name, os.getenv(name))
         return default
+
+
+def _execution_limits() -> Dict[str, Any]:
+    """单个 Agent 一轮对话的执行边界；每次读取，便于运行时调整和测试。"""
+    return {
+        "rounds": min(max(_env_int("KORA_AGENT_MAX_ROUNDS", 3), 1), 6),               # 模型来回的最大轮数
+        "per_response": min(max(_env_int("KORA_MAX_TOOL_CALLS_PER_RESPONSE", 4), 1), 10),  # 单次模型回复最多执行的工具数
+        "per_turn": min(max(_env_int("KORA_MAX_TOOL_CALLS_PER_TURN", 8), 1), 20),          # 单个 Agent 本轮最多执行的工具数
+        "max_failures": 2,                                                                  # 同一工具失败几次后不再执行
+        "tool_timeout_s": max(0.01, _env_float("KORA_TOOL_TIMEOUT_S", 20)),              # 异步本地工具的超时
+    }
+
+
+# 写给模型：按错误码类别处理工具失败。
+_TOOL_ERROR_GUIDE = (
+    "工具失败时返回 success=false、error_code 和 error：invalid_args 可修正参数后再试一次；"
+    "rule_violation、not_allowed、duplicate、confirmation_unavailable、limit_exceeded、repeated_failure、unavailable "
+    "不要再调用同一工具，按 error 说明边界；timeout、upstream_error、circuit_open 说明暂时无法查询，不要编造结果。"
+)
 
 
 @dataclass
@@ -260,6 +282,8 @@ class OrchestratorResult:
     retryable: bool = False
     error_code: Optional[str] = None
     pending_actions: List[Dict[str, Any]] = field(default_factory=list)
+    # 交付检查报告，见 agents/delivery.py；只进轨迹，不直接返回给用户。
+    delivery: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -388,8 +412,11 @@ class BaseAgent:
         tools = self._tools_for(req)
         tools_used: List[str] = []
         tool_traces: List[Dict[str, Any]] = []
+        limits = _execution_limits()
+        calls_made = 0
+        failures: Dict[str, int] = {}
         try:
-            for _ in range(3):
+            for _ in range(limits["rounds"]):
                 request_kwargs: Dict[str, Any] = {
                     "model": self._model,
                     "max_tokens": self.profile.max_tokens,
@@ -398,14 +425,7 @@ class BaseAgent:
                     "messages": messages,
                 }
                 if tools:
-                    request_kwargs["tools"] = [
-                        {
-                            "name": spec.name,
-                            "description": spec.description,
-                            "input_schema": spec.input_schema,
-                        }
-                        for spec in tools.values()
-                    ]
+                    request_kwargs["tools"] = [tool_definition(spec) for spec in tools.values()]
                 resp = await asyncio.wait_for(
                     _complete(req, self._client, stage=f"agent.{self.agent_type.value}", **request_kwargs),
                     timeout=max(1, _env_float("KORA_LLM_TIMEOUT_S", 15)),
@@ -428,7 +448,7 @@ class BaseAgent:
 
                 messages.append({"role": "assistant", "content": resp.content})
                 tool_results = []
-                for block in tool_uses:
+                for index, block in enumerate(tool_uses):
                     name = self._block_value(block, "name")
                     tool_use_id = self._block_value(block, "id")
                     args = self._block_value(block, "input") or {}
@@ -437,52 +457,72 @@ class BaseAgent:
                     call_success = True
                     result_success: Optional[bool] = None
                     error_text = ""
+                    error_code: Optional[str] = None
                     draft_id: Optional[str] = None
                     high_risk = spec is not None and requires_confirmation(spec)
-                    if spec is None:
-                        call_success = False
-                        result: Any = {"success": False, "error": f"工具不在 {self.agent_type.value} Agent 白名单中"}
-                        error_text = result["error"]
-                    else:
+                    try:
+                        if spec is None:
+                            raise ToolCallError("not_allowed", f"工具不在 {self.agent_type.value} Agent 白名单中")
+                        # 执行边界：单次回复、单轮的调用上限，以及同一工具连续失败后停止。
+                        if index >= limits["per_response"] or calls_made >= limits["per_turn"]:
+                            raise ToolCallError("limit_exceeded", "超过工具调用上限，本次未执行；请根据已有信息回答")
+                        if failures.get(name, 0) >= limits["max_failures"]:
+                            raise ToolCallError("repeated_failure", "该工具本轮已连续失败，不要再调用；请根据已有信息回答或说明暂时无法查询")
+                        calls_made += 1
                         try:
                             self._validate_tool_input(spec, args)
-                            # 调用前规则校验：不通过时既不执行也不生成草稿。
-                            violations = check_rules(spec, args, RuleContext(
-                                user_id=req.user_id, role=req.actor_role, agent_type=self.agent_type.value,
-                                phase="draft", drafts_in_request=len(unique_drafts(req.action_drafts))))
-                            if violations:
-                                raise ValueError("规则校验未通过：" + "；".join(violations))
-                            if high_risk:
-                                operation = json.dumps([name, args], sort_keys=True, ensure_ascii=True)
-                                if operation in req.unsafe_tool_calls:
-                                    raise ValueError("同一请求不能重复生成相同的动作草稿")
-                                if req.create_action_draft is None:
-                                    raise ValueError("高风险动作需要用户二次确认，当前入口不支持确认流程，未执行")
-                                req.unsafe_tool_calls.add(operation)
-                                # 只生成草稿，handler 不会被调用；用户确认后由 /actions 接口执行。
-                                req.tool_attempts.append({"tool_name": name, "retry_safe": True, "draft": True})
-                                draft = public_view(await req.create_action_draft(self.agent_type.value, spec, dict(args)))
-                                req.action_drafts.append(draft)
-                                draft_id = draft["draft_id"]
-                                result = {
-                                    "success": True, "executed": False, "status": "pending_confirmation",
-                                    "draft_id": draft_id, "summary": draft["summary"],
-                                    "message": "已生成待确认草稿，操作尚未执行。请告诉用户需要其确认后才会执行，不要声称已经完成。",
-                                }
-                                result_success = True
-                            else:
-                                req.tool_attempts.append({"tool_name": name, "retry_safe": spec.retry_safe})
-                                result = spec.handler(req, args)
-                                if inspect.isawaitable(result):
-                                    result = await result
-                                tools_used.append(name)
-                                if isinstance(result, dict) and "success" in result:
-                                    result_success = bool(result.get("success"))
-                        except Exception as ex:
-                            call_success = False
-                            logger.warning("Agent 工具 %s 执行失败: %s", name, ex)
-                            error_text = str(ex)
-                            result = {"success": False, "error": error_text}
+                        except ValueError as ex:
+                            raise ToolCallError("invalid_args", str(ex)) from None
+                        # 调用前规则校验：不通过时既不执行也不生成草稿。
+                        violations = check_rules(spec, args, RuleContext(
+                            user_id=req.user_id, role=req.actor_role, agent_type=self.agent_type.value,
+                            phase="draft", drafts_in_request=len(unique_drafts(req.action_drafts))))
+                        if violations:
+                            raise ToolCallError("rule_violation", "规则校验未通过：" + "；".join(violations))
+                        if high_risk:
+                            operation = json.dumps([name, args], sort_keys=True, ensure_ascii=True)
+                            if operation in req.unsafe_tool_calls:
+                                raise ToolCallError("duplicate", "同一请求不能重复生成相同的动作草稿")
+                            if req.create_action_draft is None:
+                                raise ToolCallError("confirmation_unavailable",
+                                                    "高风险动作需要用户二次确认，当前入口不支持确认流程，未执行")
+                            req.unsafe_tool_calls.add(operation)
+                            # 只生成草稿，handler 不会被调用；用户确认后由 /actions 接口执行。
+                            req.tool_attempts.append({"tool_name": name, "retry_safe": True, "draft": True})
+                            draft = public_view(await req.create_action_draft(self.agent_type.value, spec, dict(args)))
+                            req.action_drafts.append(draft)
+                            draft_id = draft["draft_id"]
+                            result: Any = {
+                                "success": True, "executed": False, "status": "pending_confirmation",
+                                "draft_id": draft_id, "summary": draft["summary"],
+                                "message": "已生成待确认草稿，操作尚未执行。请告诉用户需要其确认后才会执行，不要声称已经完成。",
+                            }
+                            result_success = True
+                        else:
+                            req.tool_attempts.append({"tool_name": name, "retry_safe": spec.retry_safe})
+                            result = spec.handler(req, args)
+                            if inspect.isawaitable(result):
+                                result = await asyncio.wait_for(result, timeout=limits["tool_timeout_s"])
+                            tools_used.append(name)
+                            if isinstance(result, dict) and "success" in result:
+                                result_success = bool(result.get("success"))
+                                if result_success is False:
+                                    result = {**result, "error_code": result.get("error_code") or "tool_error"}
+                                    error_code = result["error_code"]
+                    except ToolCallError as ex:
+                        call_success, error_code, error_text = False, ex.code, ex.message
+                        result = {"success": False, "error_code": ex.code, "error": ex.message}
+                    except asyncio.TimeoutError:
+                        call_success, error_code = False, "timeout"
+                        error_text = f"工具执行超过 {limits['tool_timeout_s']:g} 秒，已放弃"
+                        result = {"success": False, "error_code": error_code, "error": error_text}
+                    except Exception as ex:
+                        call_success, error_code, error_text = False, "tool_error", str(ex)
+                        result = {"success": False, "error_code": error_code, "error": error_text}
+                    if error_code:
+                        logger.warning("Agent 工具 %s 失败 [%s]: %s", name, error_code, error_text or result.get("error"))
+                        if error_code not in ("not_allowed", "limit_exceeded", "repeated_failure"):
+                            failures[name] = failures.get(name, 0) + 1
                     tool_latency_ms = (time.monotonic() - tool_t0) * 1000
                     found = result.get("results") if isinstance(result, dict) else None
                     if not error_text and isinstance(result, dict):
@@ -502,6 +542,7 @@ class BaseAgent:
                             "cached": bool(result.get("cached")) if isinstance(result, dict) else False,
                             "reranked": bool(result.get("reranked")) if isinstance(result, dict) else False,
                             "error": error_text,
+                            "error_code": error_code,
                             "source": result.get("source", "local") if isinstance(result, dict) else "local",
                             "mcp_server": result.get("mcp_server") if isinstance(result, dict) else None,
                             "mcp_tool": result.get("mcp_tool") if isinstance(result, dict) else None,
@@ -519,7 +560,7 @@ class BaseAgent:
                 messages.append({"role": "user", "content": tool_results})
 
             raise AgentCallError(
-                f"{self.agent_type.value} 工具调用超过最大轮数",
+                f"{self.agent_type.value} 工具调用超过最大轮数（{limits['rounds']}）",
                 tools_used,
                 tool_traces,
             )
@@ -583,6 +624,8 @@ class BaseAgent:
         )
         if req.intent in _BRIEF_ACK:
             profile_prompt += _BRIEF_ACK_STYLE
+        if self._tools_for(req):
+            profile_prompt += "\n" + _TOOL_ERROR_GUIDE
         prompt = f"{self.system_prompt}{profile_prompt}"
         if any(requires_confirmation(spec) for spec in self._tools_for(req).values()):
             prompt += (
@@ -605,6 +648,12 @@ class BaseAgent:
             "intent_confidence": round(req.intent_confidence, 4),
             "available_entities": req.entities or {},
         }
+        state = req.conversation_state or {}
+        if state.get("goal"):
+            packet["goal"] = {key: state["goal"].get(key) for key in ("intent", "summary")}
+        if state.get("missing"):
+            # 只缺这些字段时才需要追问，并且一次只问一个。
+            packet["missing_fields"] = list(state["missing"])
         return json.dumps(packet, ensure_ascii=False)
 
 
@@ -913,7 +962,7 @@ class AgentOrchestrator:
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        client = AsyncAnthropic(**kwargs)
+        client = AsyncAnthropic(**kwargs, max_retries=llm_max_retries())
 
         self._intent_recognizer = IntentRecognizer(api_key=api_key, base_url=base_url, model=fast_model(model))
         self._skill_manager = skill_manager
@@ -1047,9 +1096,32 @@ class AgentOrchestrator:
             "latency_ms": round(result.latency_ms, 1),
             "status": result.status,
             "retryable": result.retryable,
+            "delivery": result.delivery,
         }
         from core.redaction import redact
         self._recent_tool_traces.append(redact(trace))
+
+    def _finalize(self, req: Request, result: OrchestratorResult) -> OrchestratorResult:
+        """记录本轮进展到会话状态，并写入轨迹。"""
+        if req.conversation_state is not None:
+            from core.conversation_state import record_turn
+            record_turn(req.conversation_state, req.request_id, intent=result.intent.value if result.intent else None,
+                        status=result.status, tool_traces=result.tool_traces, delivery=result.delivery)
+        self._record_tool_trace(result)
+        return result
+
+    @staticmethod
+    def _deliver(req: Request, content: str, tool_traces: List[Dict[str, Any]], drafts: List[Dict[str, Any]],
+                 status: str, *, fixed_text: bool = False):
+        """交付检查；固定话术（澄清、转人工交接）不需要检查。"""
+        if fixed_text:
+            return content, {"status": "fixed_text", "outcome": "failed" if status == "failed" else "answered"}
+        content, report = check_delivery(content, tool_traces=tool_traces, knowledge=req.knowledge, drafts=drafts,
+                                         status=status, lang=req.language)
+        if report["status"] == "corrected":
+            record_event("delivery_corrected")
+            logger.warning("请求 %s 的回复声称完成未执行的操作：%s", req.request_id, report["unbacked_claims"])
+        return content, report
 
     def get_tool_trace(self, request_id: str) -> Optional[Dict[str, Any]]:
         for trace in reversed(self._recent_tool_traces):
@@ -1086,7 +1158,7 @@ class AgentOrchestrator:
         if req.conversation_state is not None:
             from core.conversation_state import merge_state
             req.conversation_state = merge_state(req.conversation_state, req.entities,
-                req.intent_group, req.message, req.request_id)
+                req.intent_group, req.message, req.request_id, intent=req.intent.value if req.intent else None)
             req.entities = req.conversation_state["entities"]
 
         if self._needs_clarification(req):
@@ -1101,9 +1173,9 @@ class AgentOrchestrator:
                 primary_agent=AgentType.GENERAL,
                 routing_reason="低置信度 OTHER 意图，先澄清用户需求",
                 routing_confidence=req.intent_confidence,
+                delivery={"status": "fixed_text", "outcome": "awaiting_user"},
             )
-            self._record_tool_trace(result)
-            return result
+            return self._finalize(req, result)
 
         # 复杂问题自动并行协作，例如同一句同时涉及登录故障和扣款/退款。
         decision = self._route_decision(req)
@@ -1128,9 +1200,13 @@ class AgentOrchestrator:
             # 生产环境：此处创建工单、通知人工客服
 
         drafts = unique_drafts(req.action_drafts)
+        status = response.status if response.success else "failed"
+        tool_traces = req.prefetch_traces + list(response.tool_traces)
+        content, delivery = self._deliver(req, response.content, tool_traces, drafts, status,
+                                          fixed_text=response.agent_type == AgentType.ESCALATION)
         result = OrchestratorResult(
             request_id=req.request_id,
-            response=response.content + pending_notice(drafts, req.language),
+            response=content + pending_notice(drafts, req.language),
             agent_type=response.agent_type,
             intent=req.intent,
             escalated=escalated,
@@ -1139,16 +1215,16 @@ class AgentOrchestrator:
             primary_agent=decision.primary_agent,
             supporting_agents=[],
             tools_used=list(response.tools_used),
-            tool_traces=req.prefetch_traces + list(response.tool_traces),
+            tool_traces=tool_traces,
             routing_reason=decision.reason,
             routing_confidence=decision.confidence,
-            status=response.status if response.success else "failed",
+            status=status,
             retryable=not response.success and all(attempt.get("retry_safe", False) for attempt in req.tool_attempts),
             error_code=response.error_code if not response.success else None,
             pending_actions=drafts,
+            delivery=delivery,
         )
-        self._record_tool_trace(result)
-        return result
+        return self._finalize(req, result)
 
     async def run_parallel(self, req: Request, decision: RoutingDecision) -> OrchestratorResult:
         """
@@ -1178,9 +1254,10 @@ class AgentOrchestrator:
             for trace in response.tool_traces
         ]
         drafts = unique_drafts(req.action_drafts)
+        content, delivery = self._deliver(req, composed.content, tool_traces, drafts, composed.status)
         result = OrchestratorResult(
             request_id=req.request_id,
-            response=composed.content + pending_notice(drafts, req.language),
+            response=content + pending_notice(drafts, req.language),
             agent_type=decision.primary_agent,
             intent=req.intent,
             escalated=escalated,
@@ -1199,9 +1276,9 @@ class AgentOrchestrator:
             retryable=composed.status == "failed" and all(attempt.get("retry_safe", False) for attempt in req.tool_attempts),
             error_code="agent_failed" if composed.status == "failed" else None,
             pending_actions=drafts,
+            delivery=delivery,
         )
-        self._record_tool_trace(result)
-        return result
+        return self._finalize(req, result)
 
     # ── 路由逻辑 ──────────────────────────────────────────────────────────────
 

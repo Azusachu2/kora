@@ -30,7 +30,7 @@ from redis.exceptions import WatchError
 from anthropic import AsyncAnthropic
 
 from core.embedding import open_collection
-from core.llm_utils import create_message, extract_text_content
+from core.llm_utils import create_message, extract_text_content, llm_max_retries
 from core.performance import record_event
 from core.concurrency import KeyedLocks, redis_lease
 
@@ -108,7 +108,7 @@ class MemoryManager:
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        self._client = AsyncAnthropic(**kwargs)
+        self._client = AsyncAnthropic(**kwargs, max_retries=llm_max_retries())
         self._model  = model
 
         self._redis = redis.from_url(redis_url, decode_responses=True)

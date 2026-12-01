@@ -29,6 +29,43 @@ if TYPE_CHECKING:
 
 AgentToolHandler = Callable[["Request", Dict[str, Any]], Union[Any, Awaitable[Any]]]
 
+# 工具调用失败时 tool_result 中的 error_code；模型、轨迹和监控都按这些类别处理。
+TOOL_ERROR_CODES: Dict[str, str] = {
+    "not_allowed": "工具不在当前角色的白名单中",
+    "invalid_args": "参数不符合 JSON Schema 或工具要求",
+    "rule_violation": "调用前规则校验未通过",
+    "duplicate": "同一请求内重复的动作",
+    "confirmation_unavailable": "当前入口没有二次确认通道，高风险动作不能执行",
+    "limit_exceeded": "超过单次回复或单轮的工具调用上限，未执行",
+    "repeated_failure": "同一工具本轮已连续失败，停止再调",
+    "timeout": "执行超时",
+    "circuit_open": "工具熔断中，暂时不可用",
+    "unavailable": "工具未初始化或依赖不可用",
+    "not_found": "工具不存在",
+    "upstream_error": "外部服务或检索失败",
+    "tool_error": "工具返回失败，未细分原因",
+}
+# 出现这些错误时，本轮不应再调用同一工具。
+STOP_CALLING_CODES = frozenset({"not_allowed", "rule_violation", "duplicate", "confirmation_unavailable",
+                                "limit_exceeded", "repeated_failure", "unavailable", "not_found"})
+
+
+class ToolCallError(Exception):
+    """执行器拒绝或中止一次工具调用；code 取自 TOOL_ERROR_CODES。"""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code if code in TOOL_ERROR_CODES else "tool_error"
+        self.message = message
+
+
+def tool_definition(spec: "AgentToolSpec") -> Dict[str, Any]:
+    """发给模型的工具定义：描述后附上返回字段说明。"""
+    description = spec.description
+    if spec.returns:
+        description += " 返回字段：" + "；".join(f"{key}（{meaning}）" for key, meaning in spec.returns.items()) + "。"
+    return {"name": spec.name, "description": description, "input_schema": spec.input_schema}
+
 
 @dataclass(frozen=True)
 class AgentToolSpec:
@@ -40,6 +77,9 @@ class AgentToolSpec:
     confirm_text 是给用户看的操作说明模板，按语言提供，例如
     {"zh": "退款 {amount} 元（订单 {order_id}）", "en": "Refund {amount} for order {order_id}"}；
     可用参数名、{params}（全部参数）和 {tool} 占位。未提供时显示“工具名（参数）”。
+    returns 说明成功时返回的字段 {字段名: 含义}，会附在发给模型的工具描述里；
+    失败时统一返回 {"success": false, "error_code": TOOL_ERROR_CODES 中的值, "error": 说明}。
+    需要网络或磁盘 I/O 的 handler 必须是 async，才受 KORA_TOOL_TIMEOUT_S 超时约束；同步 handler 只做纯计算。
     """
 
     name: str
@@ -51,8 +91,14 @@ class AgentToolSpec:
     risk_categories: Tuple[str, ...] = ()
     rules: Tuple[ActionRule, ...] = ()
     confirm_text: Optional[Dict[str, str]] = None
+    returns: Optional[Dict[str, str]] = None
 
     def __post_init__(self):
+        if self.returns is not None:
+            if not isinstance(self.returns, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str) and v for k, v in self.returns.items()):
+                raise ValueError(f"工具 {self.name} 的 returns 必须是 {{字段名: 含义}}")
+            object.__setattr__(self, "returns", dict(self.returns))
         if self.confirm_text is not None:
             if not isinstance(self.confirm_text, dict) or not all(
                     isinstance(k, str) and isinstance(v, str) and v for k, v in self.confirm_text.items()):
@@ -82,6 +128,7 @@ def make_tool(
     risk_categories: Tuple[str, ...] = (),
     rules: Tuple[ActionRule, ...] = (),
     confirm_text: Optional[Dict[str, str]] = None,
+    returns: Optional[Dict[str, str]] = None,
 ) -> AgentToolSpec:
     """创建带 JSON Schema 的 Agent 工具。
 
@@ -105,6 +152,7 @@ def make_tool(
         risk_categories=tuple(risk_categories),
         rules=tuple(rules),
         confirm_text=confirm_text,
+        returns=returns,
     )
 
 
@@ -201,7 +249,7 @@ def compare_amounts(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
         first = float(args["amount_a"])
         second = float(args["amount_b"])
     except (KeyError, TypeError, ValueError):
-        return {"success": False, "error": "amount_a 和 amount_b 必须是数字"}
+        return {"success": False, "error_code": "invalid_args", "error": "amount_a 和 amount_b 必须是数字"}
     return {
         "success": True,
         "amount_a": first,
@@ -230,9 +278,9 @@ def build_shared_rag_tools(tool_manager: Any) -> Dict[str, AgentToolSpec]:
         query = str(args.get("query") or req.message or "").strip()
         top_k = args.get("top_k", 5)
         if not query:
-            return {"success": False, "error": "query 不能为空", "results": []}
+            return {"success": False, "error_code": "invalid_args", "error": "query 不能为空", "results": []}
         if tool_manager is None:
-            return {"success": False, "error": "RAG 工具未初始化", "results": []}
+            return {"success": False, "error_code": "unavailable", "error": "RAG 工具未初始化", "results": []}
 
         result = await tool_manager.search_with_rewrite(
             "knowledge_search",
@@ -243,6 +291,7 @@ def build_shared_rag_tools(tool_manager: Any) -> Dict[str, AgentToolSpec]:
             return {
                 "success": False,
                 "query": query,
+                "error_code": getattr(result, "error_code", None) or "upstream_error",
                 "error": getattr(result, "error", "知识库检索失败"),
                 "results": [],
                 "reranked": False,
@@ -269,6 +318,8 @@ def build_shared_rag_tools(tool_manager: Any) -> Dict[str, AgentToolSpec]:
             search_knowledge_base,
             required=["query"],
             retry_safe=True,
+            returns={"results": "文档片段列表，含 title、content、score；为空表示知识库没有相关资料",
+                     "cached": "是否命中缓存", "reranked": "是否经过重排"},
         )
     }
 
@@ -281,6 +332,8 @@ def general_tools() -> Dict[str, AgentToolSpec]:
             {"focus": {"type": "string", "description": "希望关注的业务方向"}},
             inspect_request_context,
             retry_safe=True,
+            returns={"intent": "意图", "urgency": "紧急度", "entities": "已提取的订单号、金额等实体",
+                     "context_available": "是否有历史上下文"},
         ),
         "suggest_required_fields": make_tool(
             "suggest_required_fields",
@@ -288,6 +341,7 @@ def general_tools() -> Dict[str, AgentToolSpec]:
             {},
             suggest_required_fields,
             retry_safe=True,
+            returns={"required_fields": "建议向用户补充的字段，可能为空", "known_entities": "已知实体"},
         ),
     }
 
@@ -301,6 +355,8 @@ def technical_tools() -> Dict[str, AgentToolSpec]:
             lookup_error_code,
             required=["error_code"],
             retry_safe=True,
+            returns={"meaning": "错误码含义", "next_steps": "低风险排查方向",
+                     "server_log_checked": "固定为 false，表示没有查看服务端日志"},
         ),
         "build_diagnostic_plan": make_tool(
             "build_diagnostic_plan",
@@ -312,6 +368,7 @@ def technical_tools() -> Dict[str, AgentToolSpec]:
             build_diagnostic_plan,
             required=["environment", "reproduced"],
             retry_safe=True,
+            returns={"diagnostic_steps": "按风险从低到高排列的排障步骤"},
         ),
     }
 
@@ -324,6 +381,8 @@ def billing_tools() -> Dict[str, AgentToolSpec]:
             {"payment_channel": {"type": "string", "description": "支付渠道，例如微信、支付宝、银行卡"}},
             check_billing_fields,
             retry_safe=True,
+            returns={"fields": "各核验字段是否已提供", "missing_fields": "还缺的字段",
+                     "can_confirm_refund": "固定为 false，本工具不能确认退款"},
         ),
         "compare_amounts": make_tool(
             "compare_amounts",
@@ -335,6 +394,7 @@ def billing_tools() -> Dict[str, AgentToolSpec]:
             compare_amounts,
             required=["amount_a", "amount_b"],
             retry_safe=True,
+            returns={"difference": "amount_a 减 amount_b 的差值", "interpretation": "差值的含义边界"},
         ),
     }
 
@@ -347,5 +407,6 @@ def escalation_tools() -> Dict[str, AgentToolSpec]:
             {"reason": {"type": "string", "description": "需要升级的原因"}},
             create_handoff_summary,
             retry_safe=True,
+            returns={"reason": "升级原因", "intent": "意图", "urgency": "紧急度", "entities": "已知实体"},
         ),
     }

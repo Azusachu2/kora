@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from anthropic import AsyncAnthropic
 
-from core.llm_utils import create_message, extract_text_content
+from core.llm_utils import create_message, extract_text_content, llm_max_retries
 from core.concurrency import KeyedLocks
 from core.performance import measure_stage, record_event
 
@@ -49,6 +49,8 @@ class ToolResult:
     cached:         bool = False
     latency_ms:     float = 0.0
     reranked:       bool = False   # 是否经过重排
+    # 失败分类，取值见 agents/tools.py 的 TOOL_ERROR_CODES：not_found / invalid_args / circuit_open / timeout / upstream_error
+    error_code:     Optional[str] = None
 
 
 @dataclass
@@ -148,7 +150,7 @@ class MCPToolManager:
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        self._client = AsyncAnthropic(**kwargs)
+        self._client = AsyncAnthropic(**kwargs, max_retries=llm_max_retries())
         self._model  = model
         self._tools: Dict[str, Tool] = {}
         self._cache_versions: Dict[str, int] = {}
@@ -196,13 +198,13 @@ class MCPToolManager:
         """
         tool = self._tools.get(name)
         if not tool:
-            return ToolResult(success=False, data=None, tool_name=name, error=f"工具不存在: {name}")
+            return ToolResult(success=False, data=None, tool_name=name, error=f"工具不存在: {name}", error_code="not_found")
 
         try:
             self._validate_params(tool, params)
         except ValueError as ex:
             # 用户参数错误不应使健康的外部服务被熔断。
-            return ToolResult(success=False, data=None, tool_name=name, error=str(ex))
+            return ToolResult(success=False, data=None, tool_name=name, error=str(ex), error_code="invalid_args")
         cache_version = self._cache_versions.get(name, 0)
         cache_rerank_top_k = rerank_top_k if rerank_top_k > 0 and tool.supports_rerank else 0
 
@@ -224,7 +226,7 @@ class MCPToolManager:
         # 熔断检查
         if not tool.breaker.allow():
             error = f"工具熔断中: {name}，请稍后重试"
-            return await self._fallback_result(tool, params, context, error)
+            return await self._fallback_result(tool, params, context, error, "circuit_open")
 
         generation = tool.breaker.generation
         t0 = time.monotonic()
@@ -261,14 +263,14 @@ class MCPToolManager:
             tool.stats.consecutive_fails += 1
             tool.breaker.record_failure(generation)
             logger.error(f"工具超时: {name} ({tool.timeout_s}s)")
-            return await self._fallback_result(tool, params, context, "执行超时")
+            return await self._fallback_result(tool, params, context, "执行超时", "timeout")
 
         except Exception as ex:
             tool.stats.failed += 1
             tool.stats.consecutive_fails += 1
             tool.breaker.record_failure(generation)
             logger.error(f"工具异常: {name} — {ex}")
-            return await self._fallback_result(tool, params, context, str(ex))
+            return await self._fallback_result(tool, params, context, str(ex), "upstream_error")
 
     async def _fallback_result(
         self,
@@ -276,10 +278,11 @@ class MCPToolManager:
         params: Dict[str, Any],
         context: Optional[Dict[str, Any]],
         error: str,
+        error_code: str = "upstream_error",
     ) -> ToolResult:
         """工具不可用时返回降级结果，而不是把空错误直接暴露给调用方。"""
         if tool.fallback is None:
-            return ToolResult(success=False, data=None, tool_name=tool.name, error=error)
+            return ToolResult(success=False, data=None, tool_name=tool.name, error=error, error_code=error_code)
         try:
             data = tool.fallback(params, context, error)
             if asyncio.iscoroutine(data):
@@ -289,10 +292,12 @@ class MCPToolManager:
                 data=data,
                 tool_name=tool.name,
                 error=error,
+                error_code=error_code,
             )
         except Exception as ex:
             logger.error(f"工具降级失败: {tool.name} — {ex}")
-            return ToolResult(success=False, data=None, tool_name=tool.name, error=f"{error}; fallback失败: {ex}")
+            return ToolResult(success=False, data=None, tool_name=tool.name, error=f"{error}; fallback失败: {ex}",
+                              error_code=error_code)
 
     async def _run_handler(
         self,
@@ -359,12 +364,12 @@ class MCPToolManager:
         这是解决"检索不全、召回不好"的完整方案。
         """
         if type(top_k) is not int or not 1 <= top_k <= 20:
-            return ToolResult(False, [], tool_name, error="top_k 必须是 1–20 的整数")
+            return ToolResult(False, [], tool_name, error="top_k 必须是 1–20 的整数", error_code="invalid_args")
         if not isinstance(query, str) or not query.strip() or len(query) > 2000:
-            return ToolResult(False, [], tool_name, error="query 必须是 1–2000 字符的非空文本")
+            return ToolResult(False, [], tool_name, error="query 必须是 1–2000 字符的非空文本", error_code="invalid_args")
         tool = self._tools.get(tool_name)
         if tool is None:
-            return ToolResult(False, [], tool_name, error=f"工具不存在: {tool_name}")
+            return ToolResult(False, [], tool_name, error=f"工具不存在: {tool_name}", error_code="not_found")
         version = self._cache_versions.get(tool_name, 0)
         cache_name = f"{tool_name}:pipeline"
         params = {"query": query, "top_k": top_k, "version": version}
@@ -418,7 +423,10 @@ class MCPToolManager:
             # 检索正常但没有相关资料，与检索失败是两回事。
             if results and all(isinstance(r, ToolResult) and r.success for r in results):
                 return ToolResult(success=True, data=[], tool_name=tool_name)
-            return ToolResult(success=False, data=[], tool_name=tool_name, error="检索无可用结果：" + "; ".join(dict.fromkeys(r.error for r in results if isinstance(r, ToolResult) and r.error)))
+            codes = [r.error_code for r in results if isinstance(r, ToolResult) and r.error_code]
+            return ToolResult(success=False, data=[], tool_name=tool_name,
+                              error="检索无可用结果：" + "; ".join(dict.fromkeys(r.error for r in results if isinstance(r, ToolResult) and r.error)),
+                              error_code=codes[0] if codes else "upstream_error")
 
         # 4. 重排：用 LLM 对合并结果按相关性打分，取 Top-K（可关闭，关闭时按检索分排序）
         if not self.rag_rerank:

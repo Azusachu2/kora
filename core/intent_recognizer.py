@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 
 from anthropic import AsyncAnthropic
 
-from core.llm_utils import create_message, extract_text_content
+from core.llm_utils import create_message, extract_text_content, llm_max_retries
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +179,7 @@ class IntentRecognizer:
         kwargs: Dict[str, Any] = {"api_key": api_key}
         if base_url:
             kwargs["base_url"] = base_url
-        self.client    = AsyncAnthropic(**kwargs)
+        self.client    = AsyncAnthropic(**kwargs, max_retries=llm_max_retries())
         self.model     = model
         self.threshold = confidence_threshold
         from core.intent_embedding import IntentEmbedding

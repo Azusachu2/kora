@@ -215,11 +215,18 @@ class ActionError(Exception):
         self.draft = draft
 
 
-class ActionDraftStore:
-    """Redis 草稿：pending 草稿按 TTL 过期；处理后保留 7 天供核验。"""
+def _audit_fields(draft: Dict[str, Any], **extra: Any) -> Dict[str, Any]:
+    return {"draft_id": draft["draft_id"], "tool": draft["tool_name"], "risk_categories": draft["risk_categories"],
+            "user_id": draft["user_id"], "conv_id": draft["conv_id"], "request_id": draft["request_id"],
+            "agent_type": draft["agent_type"], **extra}
 
-    def __init__(self, redis: Any):
+
+class ActionDraftStore:
+    """Redis 草稿：pending 草稿按 TTL 过期；处理后保留 7 天供核验。生成新草稿时写审计记录。"""
+
+    def __init__(self, redis: Any, audit: Any = None):
         self._redis = redis
+        self._audit = audit
 
     @staticmethod
     def _key(draft_id: str) -> str:
@@ -231,7 +238,7 @@ class ActionDraftStore:
 
     async def create(self, *, user_id: str, conv_id: str, request_id: str, agent_type: str,
                      spec: Any, args: Dict[str, Any], entities: Optional[Dict[str, Any]] = None,
-                     lang: str = language.DEFAULT) -> Dict[str, Any]:
+                     lang: str = language.DEFAULT, actor_role: Optional[str] = None) -> Dict[str, Any]:
         """生成草稿；同一用户、会话、角色下相同工具和参数的 pending 草稿只保留一个。"""
         ttl = draft_ttl_s()
         identity = json.dumps([user_id, conv_id, agent_type, spec.name, args], sort_keys=True, ensure_ascii=True)
@@ -260,14 +267,16 @@ class ActionDraftStore:
         }
         # 先写草稿再占去重键，避免并发读到尚未写入的草稿 ID。
         await self._save(draft, ttl)
-        if await self._redis.set(dedupe_key, draft["draft_id"], nx=True, ex=ttl):
-            return draft
-        existing_id = await self._redis.get(dedupe_key)
-        existing = await self.get(existing_id) if existing_id else None
-        if existing and existing["status"] == "pending" and existing["expires_at"] > now:
-            await self._redis.delete(self._key(draft["draft_id"]))
-            return existing
-        await self._redis.set(dedupe_key, draft["draft_id"], ex=ttl)
+        if not await self._redis.set(dedupe_key, draft["draft_id"], nx=True, ex=ttl):
+            existing_id = await self._redis.get(dedupe_key)
+            existing = await self.get(existing_id) if existing_id else None
+            if existing and existing["status"] == "pending" and existing["expires_at"] > now:
+                await self._redis.delete(self._key(draft["draft_id"]))
+                return existing
+            await self._redis.set(dedupe_key, draft["draft_id"], ex=ttl)
+        if self._audit is not None:
+            await self._audit.record("action.draft_created", **_audit_fields(draft, role=actor_role, args=args,
+                                                                            summary=draft["summary"]))
         return draft
 
     async def get(self, draft_id: Any) -> Optional[Dict[str, Any]]:
@@ -291,37 +300,62 @@ class ActionDraftStore:
 # ── 确认 / 拒绝 ───────────────────────────────────────────────────────────────
 
 class ActionService:
-    """用户对草稿的查看、拒绝和确认执行。resolve_tool(agent_type, name) 返回当前工具规格。"""
+    """用户对草稿的查看、拒绝和确认执行。resolve_tool(agent_type, name) 返回当前工具规格。
 
-    def __init__(self, store: ActionDraftStore, resolve_tool: Callable[[str, str], Any]):
+    传入 audit 时，确认请求、执行结果、拒绝和被拒原因都写审计记录；
+    确认请求的审计写入失败时不执行动作（返回 503），保证不会有无记录的执行。
+    """
+
+    def __init__(self, store: ActionDraftStore, resolve_tool: Callable[[str, str], Any], audit: Any = None):
         self._store = store
         self._resolve_tool = resolve_tool
+        self._audit = audit
+
+    async def _record(self, event: str, *, strict: bool = False, **fields: Any) -> None:
+        if self._audit is not None:
+            await self._audit.record(event, strict=strict, **fields)
 
     async def view(self, draft_id: str, user_id: str) -> Dict[str, Any]:
         return public_view(await self._owned(draft_id, user_id))
 
     async def reject(self, draft_id: str, user_id: str) -> Dict[str, Any]:
-        draft = await self._owned(draft_id, user_id)
-        self._require_pending(draft)
-        if not await self._store.claim(draft_id, "rejected"):
-            raise ActionError(409, "草稿正在处理或已处理", public_view(draft))
+        try:
+            draft = await self._owned(draft_id, user_id)
+            self._require_pending(draft)
+            if not await self._store.claim(draft_id, "rejected"):
+                raise ActionError(409, "草稿正在处理或已处理", public_view(draft))
+        except ActionError as ex:
+            await self._record("action.denied", decision="reject", draft_id=draft_id, user_id=user_id,
+                               status_code=ex.status_code, reason=ex.message)
+            raise
         draft.update(status="rejected", decided_at=time.time())
         await self._store.save_decided(draft)
+        await self._record("action.rejected", **_audit_fields(draft))
         return public_view(draft)
 
     async def confirm(self, draft_id: str, user_id: str, role: Optional[str]) -> Dict[str, Any]:
         from agents.agent_orchestrator import Request
+        from core.audit import AuditUnavailable
 
-        draft = await self._owned(draft_id, user_id)
-        self._require_pending(draft)
-        spec = self._resolve_tool(draft["agent_type"], draft["tool_name"])
-        if spec is None or tool_fingerprint(spec) != draft["fingerprint"]:
-            raise ActionError(409, "工具已下线或定义已变化，请重新发起请求", public_view(draft))
-        violations = check_rules(spec, draft["args"], RuleContext(user_id, role, draft["agent_type"], "execute"))
-        if violations:
-            raise ActionError(403, "；".join(violations), public_view(draft))
-        if not await self._store.claim(draft_id, "confirmed"):
-            raise ActionError(409, "草稿正在处理或已处理", public_view(draft))
+        try:
+            draft = await self._owned(draft_id, user_id)
+            self._require_pending(draft)
+            spec = self._resolve_tool(draft["agent_type"], draft["tool_name"])
+            if spec is None or tool_fingerprint(spec) != draft["fingerprint"]:
+                raise ActionError(409, "工具已下线或定义已变化，请重新发起请求", public_view(draft))
+            violations = check_rules(spec, draft["args"], RuleContext(user_id, role, draft["agent_type"], "execute"))
+            if violations:
+                raise ActionError(403, "；".join(violations), public_view(draft))
+            try:
+                await self._record("action.confirm_requested", strict=True, **_audit_fields(draft, role=role))
+            except AuditUnavailable:
+                raise ActionError(503, "审计记录暂时不可用，为保证可追溯，本次未执行，请稍后重试", public_view(draft)) from None
+            if not await self._store.claim(draft_id, "confirmed"):
+                raise ActionError(409, "草稿正在处理或已处理", public_view(draft))
+        except ActionError as ex:
+            await self._record("action.denied", decision="confirm", draft_id=draft_id, user_id=user_id, role=role,
+                               status_code=ex.status_code, reason=ex.message)
+            raise
 
         # 先落 executing：进程在执行中崩溃时，草稿停在该状态，不会被再次确认。
         draft.update(status="executing", decided_at=time.time())
@@ -343,6 +377,8 @@ class ActionService:
             failed = isinstance(result, dict) and result.get("success") is False
             draft.update(status="failed" if failed else "executed", result=_bounded(result))
         await self._store.save_decided(draft)
+        await self._record("action." + draft["status"], **_audit_fields(draft, role=role, result=draft.get("result"),
+                                                                         error=draft.get("error")))
         return public_view(draft)
 
     async def _owned(self, draft_id: str, user_id: str) -> Dict[str, Any]:
