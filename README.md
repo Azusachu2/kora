@@ -772,6 +772,7 @@ python -m pytest -q
 # 真实 Redis / ChromaDB 的集成检查，在已启动的根目录部署中执行。
 docker compose exec -T kora python tests/verify_request_concurrency.py
 docker compose exec -T kora python tests/verify_chat_atomic.py
+docker compose exec -T kora python tests/verify_action_drafts.py
 ```
 
 集成检查使用临时测试数据并清理。单元测试通过不代表模型平台鉴权成功，部署后仍需验证真实 `/chat`；在线 Embedding 和外部 MCP 分别按前文确认调用来源和工具结果。
