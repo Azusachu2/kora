@@ -97,15 +97,17 @@ TEXTS: Dict[str, Dict[str, str]] = {
     # 以下写给模型
     "reply_language": {
         "zh": "",
-        "en": "\n\n[Reply language]\nThe user writes in English. Reply in English only, including headings and quoted "
-              "policies (translate Chinese sources). Aim for about 120–220 English words instead of the Chinese "
-              "character guidance above.",
+        "en": "\n\n[Reply language]\nThe user writes in English. Reply in English only, including quoted policies "
+              "(translate Chinese sources). Follow the same brevity rules: usually 1–3 sentences, about 25–90 English "
+              "words, instead of the Chinese character guidance above.",
     },
     "composer_language": {
         "zh": "只输出给用户看的中文回复，不要提及 Agent。\n\n"
-              "默认正文约 300–500 个中文字符，分清各问题的结论和下一步，不重复展开背景说明；用户要求详细时再展开。\n",
+              "每个问题用 1–2 句直接回答，整体约 80–250 个中文字符；不追加“下一步”或“还需要补充”段落，"
+              "只有缺少的信息会卡住处理时，最后问一个最关键的问题；用户要求详细时再展开。\n",
         "en": "只输出给用户看的英文回复（English only），不要提及 Agent。\n\n"
-              "默认正文约 180–300 个英文单词，分清各问题的结论和下一步，不重复展开背景说明；用户要求详细时再展开。\n",
+              "每个问题用 1–2 句直接回答，整体约 50–150 个英文单词；不追加“下一步”或“还需要补充”段落，"
+              "只有缺少的信息会卡住处理时，最后问一个最关键的问题；用户要求详细时再展开。\n",
     },
 }
 

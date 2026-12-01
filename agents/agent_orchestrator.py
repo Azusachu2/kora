@@ -56,6 +56,20 @@ logger = logging.getLogger(__name__)
 
 # 寒暄和表扬不需要查资料；转人工由固定流程处理，不调用模型。
 _NO_KNOWLEDGE = {IntentCategory.GREETING, IntentCategory.FEEDBACK, IntentCategory.ESCALATION, IntentCategory.HUMAN_HANDOFF}
+# 寒暄和表扬：只由 General 一句话回应，不给工具、不找辅助 Agent。
+_BRIEF_ACK = {IntentCategory.GREETING, IntentCategory.FEEDBACK}
+
+# 所有角色共用的回复风格：短、直接回答这一句，不默认追加下一步。
+_REPLY_STYLE = (
+    "回复要短，直接回答用户这一句问的内容：默认 1–3 句、约 40–150 个中文字符。"
+    "需要用户自己操作时，最多列 3 个最关键的步骤，只写做什么，不展开原因和各种结果的分支。"
+    "不要每次都追加“下一步”“还需要你补充”“如有问题请随时联系”之类的段落；"
+    "只有缺少的信息会直接卡住处理时，才在最后用一句话问一个最关键的问题。"
+    "追问时只回答新增的部分，不重复上一轮已经说过的内容，也不回顾之前聊过的其他问题。"
+    "不使用“结论：”这类小标题或加粗标签；除非用户要求对比，不使用表格。"
+    "涉及资金、账号安全或无法确认的结果时，用一句话说明边界即可。用户要求详细说明时再展开。"
+)
+_BRIEF_ACK_STYLE = "用户在寒暄或表扬：用一句话自然回应即可，不回顾之前的问题，不给建议，不追问。"
 
 
 # ── 数据结构 ──────────────────────────────────────────────────────────────────
@@ -201,6 +215,8 @@ class Request:
     context:     str = ""        # 来自 MemoryManager 的格式化上下文
     history:     Optional[List[Dict[str, str]]] = None  # 对话历史，传给意图识别
     entities:    Dict[str, List[str]] = field(default_factory=dict)
+    # 本轮消息自己提取到的实体；entities 会并入历史轮次的字段，多 Agent 协作只看本轮。
+    turn_entities: Optional[Dict[str, List[str]]] = None
     intent:      Optional[IntentCategory] = None
     intent_group: Optional[str] = None
     urgency:     Optional[UrgencyLevel]   = None
@@ -296,7 +312,7 @@ class BaseAgent:
 
     def _tools_for(self, req: Request) -> Dict[str, AgentToolSpec]:
         """寒暄和表扬直接回复，不给工具，省掉一轮模型调用。"""
-        return {} if req.intent in (IntentCategory.GREETING, IntentCategory.FEEDBACK) else self.get_tools()
+        return {} if req.intent in _BRIEF_ACK else self.get_tools()
 
     async def handle(self, req: Request) -> AgentResponse:
         t0 = time.monotonic()
@@ -560,11 +576,13 @@ class BaseAgent:
             "系统目前不能直接接通人工客服或创建工单：用户想找人工时，告诉他直接说要转人工即可（按用户的语言举例，中文如“转人工”，英文如 “talk to a human”），"
             "系统会整理好问题并说明联系方式；"
             "不要说你已经或将会替他接通人工。"
-            "默认正文约 200–400 个中文字符，先给结论，再给必要步骤；复杂复合问题可适当放宽。"
-            "避免重复用户信息、角色契约和无关背景；除非用户要求对比，不使用大表格。"
-            "引用资料时展示文档名称和依据，不展示内部检索分数、角色契约或工具名称。"
-            "只处理本角色负责的事项。用户要求详细说明时再展开，必要的依据、核验条件和处理边界必须保留。"
+            "避免重复用户信息、角色契约和无关背景。"
+            "依据资料回答时可简短注明文档名称，不展示内部检索分数、角色契约或工具名称。"
+            "只处理本角色负责的事项。\n"
+            f"[回复风格]\n{_REPLY_STYLE}"
         )
+        if req.intent in _BRIEF_ACK:
+            profile_prompt += _BRIEF_ACK_STYLE
         prompt = f"{self.system_prompt}{profile_prompt}"
         if any(requires_confirmation(spec) for spec in self._tools_for(req).values()):
             prompt += (
@@ -602,9 +620,9 @@ class GeneralAgent(BaseAgent):
     profile = AgentProfile(
         role="通用客服分诊与首轮接待",
         mission="快速回答基础问题，澄清不完整需求，并识别是否需要专业 Agent 或人工处理。",
-        workflow=("复述诉求", "判断业务范围", "直接回答或补充必要信息", "给出下一步"),
+        workflow=("判断用户这一句要什么", "直接回答，或只问一个必要问题"),
         input_contract=("对话历史", "用户画像", "意图与紧急度", "知识库上下文"),
-        output_contract=("先回应核心问题", "信息不足时只询问必要字段", "明确下一步和边界"),
+        output_contract=("直接回答核心问题", "信息不足且无法回答时只问一个最关键的问题"),
         handoff_conditions=("涉及权限、资金、隐私或复杂投诉", "用户明确要求人工"),
         tool_scope=("search_knowledge_base", "inspect_request_context", "suggest_required_fields"),
         temperature=0.3,
@@ -632,9 +650,9 @@ class TechnicalAgent(BaseAgent):
     profile = AgentProfile(
         role="技术故障诊断与排障",
         mission="基于错误码、环境和复现信息缩小根因范围，给出低风险、可验证的排查步骤。",
-        workflow=("确认现象", "判断影响范围", "按网络/权限/配置/依赖排查", "给出验证方式", "判断升级条件"),
+        workflow=("判断最可能的原因", "给出最关键的做法", "判断是否需要升级"),
         input_contract=("错误码", "问题发生时间", "运行环境", "影响范围", "最近变更", "知识库上下文"),
-        output_contract=("现象复述", "可能原因", "编号排查步骤", "验证结果", "需要补充的信息"),
+        output_contract=("一句话说明最可能的原因", "最多 3 个关键排查步骤", "无法判断时只问一个关键问题"),
         handoff_conditions=("生产大面积不可用", "数据丢失或权限异常", "需要后台日志、数据库或人工操作"),
         tool_scope=("search_knowledge_base", "lookup_error_code", "build_diagnostic_plan"),
         temperature=0.1,
@@ -642,7 +660,7 @@ class TechnicalAgent(BaseAgent):
     )
     system_prompt = (
         "你是技术支持专家。专注于：故障排查、错误诊断、系统配置。"
-        "提供清晰的步骤化解决方案。遇到需要后台操作的问题，说明需要升级处理。"
+        "直接说明最可能的原因和最关键的做法。遇到需要后台操作的问题，说明需要升级处理。"
     )
 
     def _build_role_packet(self, req: Request) -> str:
@@ -665,9 +683,9 @@ class BillingAgent(BaseAgent):
     profile = AgentProfile(
         role="账单核验与售后处理",
         mission="区分扣款、退款、发票、订阅等资金场景，解释可判断事实，并明确核验和人工审核边界。",
-        workflow=("确认账单场景", "收集必要核验字段", "区分订单/实付/退款金额", "说明处理路径与时效", "判断是否升级"),
+        workflow=("确认账单场景", "区分订单/实付/退款金额", "说明能判断的规则与时效", "判断是否需要核验或升级"),
         input_contract=("订单号", "金额与币种", "支付时间", "支付渠道", "用户期望", "知识库上下文"),
-        output_contract=("需要核验的信息", "当前可判断内容", "下一步处理路径", "时效边界"),
+        output_contract=("直接回答金额、时效或规则", "需要核验时用一句话说明边界", "缺少关键信息时只问一个问题"),
         handoff_conditions=("实际退款或补偿", "重复扣款或支付成功但订单未生效", "发票作废/重开", "企业合同或大额订单"),
         tool_scope=("search_knowledge_base", "check_billing_fields", "compare_amounts"),
         temperature=0.0,
@@ -818,7 +836,8 @@ class ResponseComposer:
             "你是客服 Response Composer，负责把多个专业 Agent 的结果合并成一条最终回复。\n"
             "要求：以主 Agent 的结论为主，按用户问题优先级组织内容；去掉重复和冲突表述；"
             "不能补造订单、退款、后台查询结果；如果结论冲突，明确说明需要核验；"
-            f"保留必要的排查步骤、核验字段和升级边界。{language.text('composer_language', req.language)}"
+            f"只保留每个问题最关键的结论；需要用户操作时最多 3 步，必要的核验或升级边界用一句话说明。"
+            f"{language.text('composer_language', req.language)}"
             f"主 Agent：{successful[0].agent_type.value}\n"
             f"用户问题：{req.message}\n"
             f"候选结果：\n{evidence}"
@@ -1062,6 +1081,8 @@ class AgentOrchestrator:
             req.intent_confidence = intent_result.confidence
             req.entities = intent_result.entities
 
+        if req.turn_entities is None:
+            req.turn_entities = dict(req.entities or {})
         if req.conversation_state is not None:
             from core.conversation_state import merge_state
             req.conversation_state = merge_state(req.conversation_state, req.entities,
@@ -1223,6 +1244,14 @@ class AgentOrchestrator:
                 confidence=max(req.intent_confidence, 0.8),
             )
 
+        # 寒暄和表扬只需一句回应：不找辅助 Agent，也就不需要汇总。
+        if req.intent in _BRIEF_ACK and AgentType.GENERAL in self._pool:
+            return RoutingDecision(
+                primary_agent=AgentType.GENERAL,
+                reason=f"意图为 {req.intent.value}，只由 general 简短回应",
+                confidence=round(min(req.intent_confidence, 1.0), 3),
+            )
+
         scores = self._domain_scores(req)
         degraded_agents = {
             agent_type
@@ -1360,6 +1389,8 @@ class AgentOrchestrator:
         """
         msg = req.message.lower()
         targets: List[AgentType] = []
+        # 只看本轮消息的实体：上几轮留下的错误码不应让之后每一句都拉上技术 Agent。
+        turn_entities = req.turn_entities if req.turn_entities is not None else (req.entities or {})
 
         technical_kws = ["崩溃", "报错", "error", "crash", "无法登录", "登录失败"]
         billing_kws = ["退款", "扣款", "发票", "账单", "支付", "订阅", "refund", "invoice"]
@@ -1368,7 +1399,7 @@ class AgentOrchestrator:
             IntentCategory.TECHNICAL,
             IntentCategory.TECHNICAL_LOGIN,
             IntentCategory.TECHNICAL_CRASH,
-        ) or (req.entities or {}).get("error_code") or any(kw in msg for kw in technical_kws):
+        ) or turn_entities.get("error_code") or any(kw in msg for kw in technical_kws):
             targets.append(AgentType.TECHNICAL)
         if req.intent in (
             IntentCategory.BILLING,

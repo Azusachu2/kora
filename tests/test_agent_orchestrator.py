@@ -100,6 +100,46 @@ def test_composer_fallback_preserves_primary_and_supporting_results():
     assert "两笔扣款" in content
 
 
+def three_agent_orchestrator():
+    orchestrator = AgentOrchestrator.__new__(AgentOrchestrator)
+    orchestrator._pool = {
+        AgentType.GENERAL: [GeneralAgent(FakeClient(), "test")],
+        AgentType.TECHNICAL: [TechnicalAgent(FakeClient(), "test")],
+        AgentType.BILLING: [BillingAgent(FakeClient(), "test")],
+    }
+    return orchestrator
+
+
+def test_thanks_after_a_technical_turn_goes_to_general_alone():
+    # 上一轮的 401 留在会话字段里，不应让一句“谢谢”拉上技术 Agent 再做汇总。
+    req = make_request(message="你们服务真不错，谢谢", intent=IntentCategory.FEEDBACK, intent_group="feedback",
+                       urgency=UrgencyLevel.LOW, entities={"error_code": ["401"], "amount": ["99 元"]})
+    decision = three_agent_orchestrator()._route_decision(req)
+    assert decision.primary_agent is AgentType.GENERAL and decision.supporting_agents == []
+    greeting = make_request(message="你好", intent=IntentCategory.GREETING, urgency=UrgencyLevel.LOW)
+    assert not three_agent_orchestrator()._route_decision(greeting).multi_agent
+
+
+def test_collaboration_only_uses_entities_from_the_current_message():
+    orchestrator = three_agent_orchestrator()
+    carried = make_request(message="那会员积分怎么算", intent=IntentCategory.QUERY, intent_group="general",
+                           urgency=UrgencyLevel.LOW, entities={"error_code": ["401"]}, turn_entities={})
+    assert AgentType.TECHNICAL not in orchestrator._collaboration_targets(carried)
+    fresh = make_request(message="又报错了", intent=IntentCategory.QUERY, intent_group="general",
+                         urgency=UrgencyLevel.LOW, entities={"error_code": ["401"]}, turn_entities={"error_code": ["401"]})
+    assert AgentType.TECHNICAL in orchestrator._collaboration_targets(fresh)
+
+
+def test_system_prompt_asks_for_short_answers_without_default_next_steps():
+    agent = TechnicalAgent(FakeClient(), "test")
+    prompt = agent._build_system_prompt(make_request())
+    assert "1–3 句" in prompt and "不要每次都追加" in prompt and "200–400" not in prompt
+    assert "编号排查步骤" not in prompt and "需要补充的信息" not in prompt
+    thanks = GeneralAgent(FakeClient(), "test")._build_system_prompt(
+        make_request(message="谢谢", intent=IntentCategory.FEEDBACK, urgency=UrgencyLevel.LOW))
+    assert "一句话自然回应" in thanks
+
+
 def test_routing_decision_can_target_escalation_pool():
     # Keep this assertion close to the public data contract used by the API.
     decision = RoutingDecision(
