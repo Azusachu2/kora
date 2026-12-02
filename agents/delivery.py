@@ -12,32 +12,63 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core import language
 
-_ACTION_ZH = "退款|退回|退还|提交|处理|办理|取消|修改|更改|删除|开通|关闭|发送|创建|登记|安排|补发|赔付|补偿|转接|接通|升级"
-_LOOKUP_ZH = "查到|查询到|查询了|核实|核查"
-# 只认客服一方的完成声明：“已为您…”“我们已经…”；“您已提交的申请”这类用户自己的动作不算。
-_ZH_CLAIM = re.compile(
-    rf"(?:已经?|刚刚?)(?:为您|帮您|给您|替您|为你|帮你|给你|替你)(?:成功)?(?:把[^，。；！？\n]{{0,12}}?)?(?P<verb>{_ACTION_ZH}|{_LOOKUP_ZH})"
-    rf"|(?:我|我们)(?:这边)?(?:已经?|刚刚?)(?:成功)?(?:为您|帮您|给您|替您|为你|帮你)?(?:把[^，。；！？\n]{{0,12}}?)?(?P<verb2>{_ACTION_ZH}|{_LOOKUP_ZH})"
-)
+# 长词在前，避免“退款”被“退”截断。
+_ACTION_ZH = ("退款|退回|退还|退|提交|处理|办理|取消|修改|更改|改|删除|删|开通|关闭|发送|创建|登记|安排|补发|赔付|补偿|"
+              "转接|接通|升级")
+_LOOKUP_ZH = "查到|查询到|查询了|查询过|查了|查过|核实了|核实过|核实|核查了|核查过|核查"
+_OBJ = r"(?:把[^，。；！？\n]{0,12}?)?"
+_YOU = r"(?:为您|帮您|给您|替您|为你|帮你|给你|替你)"
+# 只认客服一方的完成声明；“您已提交的申请”“我可以帮您改好”这类用户自己的动作或提议不算。
+_ZH_CLAIMS = [
+    # 已为您办理 / 已经给您退了
+    re.compile(rf"(?:已经?|刚刚?){_YOU}(?:成功)?{_OBJ}(?P<verb>{_ACTION_ZH}|{_LOOKUP_ZH})"),
+    # 我们已经处理好了 / 我已为您转接
+    re.compile(rf"(?:我|我们)(?:这边)?(?:已经?|刚刚?)(?:成功)?{_YOU}?{_OBJ}(?P<verb>{_ACTION_ZH}|{_LOOKUP_ZH})"),
+    # 帮您把地址改好了 / 给你补发了（口语，没有“已”，以“了”收尾）
+    re.compile(rf"{_YOU}{_OBJ}(?P<verb>{_ACTION_ZH})(?:好|掉|完|成)?了"),
+    # 您的退款申请已成功提交（被动，必须带“成功”，避免把用户转述的状态当成声明）
+    re.compile(rf"(?:您|你)的[^，。；！？\n]{{0,10}}?已经?成功(?P<verb>{_ACTION_ZH})"),
+    # 我查了一下 / 我核实过了
+    re.compile(r"(?:我|我们)(?:这边)?(?:刚刚?)?(?:帮您|帮你|为您|给您)?(?P<verb>查了|查过|查询了|查询过|核实了|核实过|核查了|核查过)"),
+]
 _EN_ACTION = ("refunded|submitted|processed|cancell?ed|deleted|updated|changed|sent|created|issued|arranged|"
               "transferred|connected|escalated|filed|opened")
 _EN_LOOKUP = "looked up|checked|verified|found"
-_EN_CLAIM = re.compile(rf"\b(?:I|we)(?:'ve| have)\s+(?:already\s+|just\s+|now\s+|successfully\s+)*"
-                       rf"(?P<verb>{_EN_ACTION}|{_EN_LOOKUP})\b", re.IGNORECASE)
+_EN_CLAIMS = [
+    # I've refunded / we have checked
+    re.compile(rf"\b(?:I|we)(?:'ve| have)\s+(?:already\s+|just\s+|now\s+|successfully\s+)*(?P<verb>{_EN_ACTION}|{_EN_LOOKUP})\b",
+               re.IGNORECASE),
+    # I cancelled / I checked（一般过去时）
+    re.compile(rf"\b(?:I|we)\s+(?:just\s+|already\s+|successfully\s+)*(?P<verb>{_EN_ACTION}|looked up|checked|verified)\b",
+               re.IGNORECASE),
+    # Your refund has been processed（被动）
+    re.compile(rf"\byour\s+(?:\w+\s+){{0,2}}(?:has|have)\s+(?:already\s+|now\s+|successfully\s+)*been\s+(?P<verb>{_EN_ACTION})\b",
+               re.IGNORECASE),
+]
 _LOOKUP_VERBS = set(_LOOKUP_ZH.split("|")) | {"looked up", "checked", "verified", "found"}
+# 条件句里的“已提交”“has been processed”说的是条件，不是声明。
+_CONDITIONAL = re.compile(r"如果|假如|要是|若是|一旦|等到|\b(?:if|once|after|when|until|before|unless)\b", re.IGNORECASE)
+_SENTENCE_END = re.compile(r"[。！？!?.;；\n]")
 # 具体时效、金额、比例。
 _FACT = re.compile(r"\d+(?:\.\d+)?\s*(?:[-–~至到]\s*\d+(?:\.\d+)?\s*)?(?:个)?(?:工作日|天|小时|分钟|元|块|%|"
                    r"business days?|days?|hours?|minutes?|yuan)", re.IGNORECASE)
 
 
 def _claims(text: str) -> List[Tuple[str, str]]:
-    found = []
-    for match in _ZH_CLAIM.finditer(text):
-        verb = match.group("verb") or match.group("verb2")
-        found.append((match.group(0), verb))
-    for match in _EN_CLAIM.finditer(text):
-        found.append((match.group(0), match.group("verb").lower()))
-    return found
+    found: Dict[int, Tuple[str, str]] = {}
+    for pattern in _ZH_CLAIMS + _EN_CLAIMS:
+        for match in pattern.finditer(text):
+            # 只看本句中、匹配之前的部分是否是条件从句。
+            starts = [m.end() for m in _SENTENCE_END.finditer(text, 0, match.start())]
+            clause = text[starts[-1] if starts else 0:match.start()]
+            if _CONDITIONAL.search(clause):
+                continue
+            verb = match.group("verb").lower()
+            # 同一位置只保留最长的一条，避免几条规则重复报告同一句话。
+            current = found.get(match.end())
+            if current is None or len(match.group(0)) > len(current[0]):
+                found[match.end()] = (match.group(0), verb)
+    return [found[end] for end in sorted(found)]
 
 
 def check_delivery(content: str, *, tool_traces: List[Dict[str, Any]], knowledge: Optional[List[Any]],
@@ -55,7 +86,9 @@ def check_delivery(content: str, *, tool_traces: List[Dict[str, Any]], knowledge
             unbacked.append(phrase)
     facts = list(dict.fromkeys(match.group(0) for match in _FACT.finditer(content or "")))[:5]
     unverified = facts if facts and not looked_up else []
-    asks_user = bool(re.search(r"[?？]\s*$", (content or "").strip()))
+    # 最后一段里有问句，就是在等用户回复（问句后面常跟一句说明，例如“方便发一下订单号吗？我帮你判断”）。
+    paragraphs = [part for part in re.split(r"\n\s*\n", (content or "").strip()) if part.strip()]
+    asks_user = bool(paragraphs and re.search(r"[?？]", paragraphs[-1]))
 
     if status == "failed":
         outcome = "failed"

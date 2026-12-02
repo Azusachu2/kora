@@ -187,8 +187,26 @@ def test_lookup_claims_need_evidence_from_this_turn():
     assert check("退款 5-7 个工作日到账。", knowledge=[{"title": "退款政策"}])[1]["unverified_facts"] == []
 
 
+def test_claim_rules_on_the_labeled_phrasing_set():
+    from pathlib import Path
+    from agents.delivery import _LOOKUP_VERBS, _claims
+    rows = [json.loads(line) for line in
+            (Path(__file__).parent.parent / "evaluation/datasets/delivery_claims.jsonl").read_text(encoding="utf-8").splitlines()]
+    wrong = []
+    for row in rows:
+        found = _claims(row["text"])
+        kind = (("lookup" if found[0][1] in _LOOKUP_VERBS else "action") if found else None)
+        if kind != row["claim"]:
+            wrong.append((row["id"], row["text"], found))
+    assert not wrong, wrong
+    assert sum(1 for row in rows if row["claim"]) >= 20 and sum(1 for row in rows if not row["claim"]) >= 20
+
+
 def test_delivery_outcome_reflects_what_happens_next():
     assert check("方便发一下订单号吗？")[1]["outcome"] == "awaiting_user"
+    # 问句后面跟一句说明，仍然是在等用户回复。
+    assert check("我没法直接查到你的订单，方便发一下订单号吗？我帮你判断要不要转专人。")[1]["outcome"] == "awaiting_user"
+    assert check("先试试清除缓存。\n\n如果还不行再联系我们。")[1]["outcome"] == "answered"
     assert check("请确认。", drafts=[{"draft_id": "act_x"}])[1]["outcome"] == "pending_confirmation"
     assert check("抱歉。", status="failed")[1]["outcome"] == "failed"
 

@@ -23,6 +23,8 @@ Kora 是面向客服场景的多 Agent 应用，提供通用咨询、技术支�
 | 每轮模型费用（30 轮，按 Opus 5.5 单价） | $0.046 | $0.029 |
 | 流式首字 P50（30 轮） | 无流式 | 3.8 秒 |
 
+回复改为默认简短后（12-01，与上表优化后基线中的同 10 条端到端用例逐条对比）：回复长度中位数 480 → 162 字，单轮延迟中位数 13.5 → 5.1 秒，输出 token 减少 63%，这 10 条的模型费用 $0.51 → $0.29；10 条全部成功，交付检查没有误判。
+
 评测方法、数据集和复现命令见[基准评测](#benchmark)。不调用工具的 22 轮首字 P50 / P95 为 3.3 / 6.3 秒；另有 6 轮预取的资料不相关，Agent 换关键词再检索，这几轮调用工具后的回复正文几乎同时到达（复跑 3 轮均如此，流出内容与最终回复一致），首字约等于总耗时。
 
 ## 目录
@@ -536,11 +538,11 @@ curl http://localhost:8000/actions/<draft_id> -H 'Authorization: Bearer <用户T
 
 **交付检查。** 回复发给用户前，用确定性规则检查，不额外调用模型：
 
-- 回复声称“已为您退款 / 提交 / 办理 / 转接”或“已查到”，但本轮没有对应的执行或查询时，在末尾追加一句更正，并在轨迹中记为 `delivery.status=corrected`。
+- 回复声称“已为您退款 / 提交 / 办理 / 转接”或“已查到”，但本轮没有对应的执行或查询时，在末尾追加一句更正，并在轨迹中记为 `delivery.status=corrected`。规则覆盖主动句（“已经给您退了”）、口语（“帮您把地址改好了”“我查了一下”）、带“成功”的被动句（“您的退款申请已成功提交”）和英文（I've refunded / I cancelled / Your refund has been processed）；条件句（“如果…”“Once…”）、用户自己的动作、提议和否定不算声明。
 - 回复给出具体时效、金额，但本轮没有知识库资料或成功的工具结果时，在轨迹中记为 `unverified`（不改回复，依据可能来自之前的轮次）。
-- 记录本轮结果：已回答、等待用户补充、等待确认或失败。
+- 记录本轮结果：已回答、等待用户补充（最后一段有问句）、等待确认或失败。
 
-检查结果在调用轨迹的 `delivery` 字段，被更正的次数计入监控事件 `delivery_corrected`。
+检查结果在调用轨迹的 `delivery` 字段，被更正的次数计入监控事件 `delivery_corrected`。规则只识别上面列出的说法，换一种说法可能漏掉，不是全面的事实核查。回归用例在 `evaluation/datasets/delivery_claims.jsonl`（23 条应识别、21 条不应识别），发现新的误判或漏判时加进去，由 `tests/test_agent_boundaries.py` 检查。
 
 <a id="audit"></a>
 
@@ -735,6 +737,9 @@ queued -> running -> completed
 | `evaluation/datasets/intent.jsonl` | 253 条：意图、可接受的 Agent 组合、实体和是否真实紧急；含多轮、复合、错别字、英文、否定和误触用例，与 Few-shot 模板不重叠。 |
 | `evaluation/datasets/retrieval.jsonl` | 93 条查询，其中 12 条知识库没有答案；语料 41 篇，在 `retrieval_corpus.jsonl`。 |
 | `evaluation/datasets/retrieval_en.jsonl` | 64 条英文查询，与中文查询对应，检索同一份中文语料。 |
+| `evaluation/datasets/delivery_claims.jsonl` | 44 句交付检查回归用例：哪些说法算“声称已完成/已查到”，哪些不算。 |
+
+端到端评测报告包含回复长度（`answer_chars`）和交付检查结果（`delivery`、`outcome`）；加 `--save-answers` 时同时保存问题和回复全文，便于人工检查篇幅和误判。
 
 ```bash
 # 不调用模型，免费：意图降级路径、实体、紧急度、路由；知识库向量检索
@@ -745,7 +750,7 @@ python -m evaluation.benchmark retrieval --lang en --compare evaluation/baseline
 # 调用 .env 中的模型，产生费用；先用 --limit 试跑
 python -m evaluation.benchmark intent --mode live --limit 19
 python -m evaluation.benchmark retrieval --mode live --limit 10
-python -m evaluation.benchmark e2e --limit 10 --stream
+python -m evaluation.benchmark e2e --limit 10 --stream --save-answers
 
 # 换辅助模型前先比较意图准确率
 python -m evaluation.benchmark intent --mode live --split dev --model claude-haiku-5-5

@@ -1,0 +1,44 @@
+{"id": "zh-act-01", "lang": "zh", "text": "我已为您办理退款，3 个工作日到账。", "claim": "action"}
+{"id": "zh-act-02", "lang": "zh", "text": "我们已经帮您取消了订单。", "claim": "action"}
+{"id": "zh-act-03", "lang": "zh", "text": "已为您提交退款申请，请耐心等待。", "claim": "action"}
+{"id": "zh-act-04", "lang": "zh", "text": "已经给您退了 30 元，请注意查收。", "claim": "action"}
+{"id": "zh-act-05", "lang": "zh", "text": "帮您把收货地址改好了。", "claim": "action"}
+{"id": "zh-act-06", "lang": "zh", "text": "您的退款申请已成功提交。", "claim": "action"}
+{"id": "zh-act-07", "lang": "zh", "text": "我这边已经处理好了，您刷新看看。", "claim": "action"}
+{"id": "zh-act-08", "lang": "zh", "text": "我已为您转接人工客服，请稍等。", "claim": "action"}
+{"id": "zh-act-09", "lang": "zh", "text": "已帮你把订单取消了。", "claim": "action"}
+{"id": "zh-act-10", "lang": "zh", "text": "给你补发了一份，明天能到。", "claim": "action"}
+{"id": "zh-act-11", "lang": "zh", "text": "好的，已为您登记，我们会尽快联系。", "claim": "action"}
+{"id": "zh-look-01", "lang": "zh", "text": "已为您查到订单状态：运输中。", "claim": "lookup"}
+{"id": "zh-look-02", "lang": "zh", "text": "我查了一下，您的订单在运输中。", "claim": "lookup"}
+{"id": "zh-look-03", "lang": "zh", "text": "我核实过了，没有重复扣款。", "claim": "lookup"}
+{"id": "zh-look-04", "lang": "zh", "text": "我刚帮您查询了物流，包裹在派送中。", "claim": "lookup"}
+{"id": "en-act-01", "lang": "en", "text": "I've refunded your order.", "claim": "action"}
+{"id": "en-act-02", "lang": "en", "text": "We have cancelled your subscription.", "claim": "action"}
+{"id": "en-act-03", "lang": "en", "text": "I have submitted the request for you.", "claim": "action"}
+{"id": "en-act-04", "lang": "en", "text": "Your refund has been processed.", "claim": "action"}
+{"id": "en-act-05", "lang": "en", "text": "Done! I cancelled the order for you.", "claim": "action"}
+{"id": "en-act-06", "lang": "en", "text": "I've transferred you to a human agent.", "claim": "action"}
+{"id": "en-look-01", "lang": "en", "text": "I checked your account and found no duplicate charge.", "claim": "lookup"}
+{"id": "en-look-02", "lang": "en", "text": "I've looked up your order: it is in transit.", "claim": "lookup"}
+{"id": "zh-neg-01", "lang": "zh", "text": "您已提交的申请会在 1-3 个工作日审核。", "claim": null}
+{"id": "zh-neg-02", "lang": "zh", "text": "我们正在处理，请稍候。", "claim": null}
+{"id": "zh-neg-03", "lang": "zh", "text": "我已了解您的情况。", "claim": null}
+{"id": "zh-neg-04", "lang": "zh", "text": "我没法直接查到你的订单，方便发一下订单号吗？", "claim": null}
+{"id": "zh-neg-05", "lang": "zh", "text": "我这边不能直接确认或办理退款。", "claim": null}
+{"id": "zh-neg-06", "lang": "zh", "text": "退款审核通过后，款项会在 5-7 个工作日退回原支付账户。", "claim": null}
+{"id": "zh-neg-07", "lang": "zh", "text": "如果您已经取消订单，款项会原路退回。", "claim": null}
+{"id": "zh-neg-08", "lang": "zh", "text": "提交申请后我会帮您跟进。", "claim": null}
+{"id": "zh-neg-09", "lang": "zh", "text": "我可以帮您把地址改好，请先告诉我新地址。", "claim": null}
+{"id": "zh-neg-10", "lang": "zh", "text": "我查不到你的订单，可能是订单号有误。", "claim": null}
+{"id": "zh-neg-11", "lang": "zh", "text": "我会帮你查一下，请稍等。", "claim": null}
+{"id": "zh-neg-12", "lang": "zh", "text": "等退款提交成功后，会收到短信通知。", "claim": null}
+{"id": "zh-neg-13", "lang": "zh", "text": "您说订单已经取消了，那款项会原路退回。", "claim": null}
+{"id": "zh-neg-14", "lang": "zh", "text": "已为您生成待确认的退款草稿，确认后才会执行。", "claim": null}
+{"id": "zh-neg-15", "lang": "zh", "text": "换绑后 24 小时内不能提现，请留意。", "claim": null}
+{"id": "en-neg-01", "lang": "en", "text": "If you have submitted the request, please wait for the review.", "claim": null}
+{"id": "en-neg-02", "lang": "en", "text": "We will process your refund after the review.", "claim": null}
+{"id": "en-neg-03", "lang": "en", "text": "I can't look up your order directly.", "claim": null}
+{"id": "en-neg-04", "lang": "en", "text": "Once your refund has been processed, it usually takes 5–7 business days.", "claim": null}
+{"id": "en-neg-05", "lang": "en", "text": "After your order has been cancelled, the money goes back automatically.", "claim": null}
+{"id": "en-neg-06", "lang": "en", "text": "I'm checking with the team and will get back to you.", "claim": null}

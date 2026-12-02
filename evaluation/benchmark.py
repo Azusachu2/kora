@@ -530,8 +530,11 @@ def tool_manager_for(kb, cfg):
 
 # ── 端到端耗时 ────────────────────────────────────────────────────────────────
 
-async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, stream=False):
-    """编排层完整一轮（不含 HTTP 与记忆），只看耗时、调用次数、token 和执行状态，不评价回答质量。"""
+async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, stream=False, save_answers=False):
+    """编排层完整一轮（不含 HTTP 与记忆），看耗时、调用次数、token、回复长度、交付检查和执行状态，不评价回答质量。
+
+    save_answers=True 时在报告中保存回复全文，便于人工检查篇幅和交付检查是否误判。
+    """
     gate = asyncio.Semaphore(concurrency)
 
     async def one(case, rep):
@@ -546,9 +549,14 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
                               context=context, history=history, conversation_state={}, emit=emitter)
                 try:
                     result = await asyncio.wait_for(orchestrator.run(req), timeout)
+                    delivery = getattr(result, "delivery", None) or {}
                     row.update(status=result.status, agents=[a.value for a in result.agent_types],
                                tools=result.tools_used, answer_chars=len(result.response),
+                               delivery=delivery.get("status"), outcome=delivery.get("outcome"),
+                               unbacked_claims=delivery.get("unbacked_claims", []),
                                prefetched=sum(t.get("results", 0) for t in getattr(result, "tool_traces", []) if t.get("event") == "knowledge_prefetch"))
+                    if save_answers:
+                        row.update(message=case["message"], answer=result.response)
                     if emitter:
                         streamed = emitter.text
                         emitter.finish(result.response)
@@ -606,6 +614,10 @@ def summarize_e2e(rows):
                                        for n, g in sorted(_group(rows, lambda r: [len(r["agents"])]).items())},
             "first_token_ms": {"p50": pct(first, 50), "p95": pct(first, 95), "n": len(first)},
             "prefetched_turns": sum(r.get("prefetched", 0) > 0 for r in rows),
+            "answer_chars": {"p50": pct([r["answer_chars"] for r in rows if r.get("answer_chars")], 50),
+                             "p95": pct([r["answer_chars"] for r in rows if r.get("answer_chars")], 95),
+                             "max": max([r["answer_chars"] for r in rows if r.get("answer_chars")], default=None)},
+            "delivery": dict(collections.Counter(r.get("delivery") or "none" for r in rows)),
             "stream_mismatch": [r["id"] for r in rows if not r.get("stream", {}).get("matched", True)],
             "tokens_by_model": {model: {"input": given, "output": produced} for model, (given, produced) in tokens.items()},
             **cost_summary(rows)}
@@ -824,7 +836,8 @@ async def execute(args):
         if prefetch:
             orchestrator.set_knowledge_prefetch(lambda query: manager.call("knowledge_search", {"query": query, "top_k": 5}))
         config.update(prefetch=prefetch, stream=args.stream)
-        rows = await run_e2e(cases, orchestrator, reps=args.reps, concurrency=args.concurrency, stream=args.stream)
+        rows = await run_e2e(cases, orchestrator, reps=args.reps, concurrency=args.concurrency, stream=args.stream,
+                             save_answers=args.save_answers)
     return build_report("e2e", "live", args.split, args.reps, fingerprint(intents, corpus), rows, config)
 
 
@@ -842,6 +855,7 @@ def main(argv=None):
     parser.add_argument("--concurrency", type=int, default=0, help="默认 intent/retrieval 为 4，e2e 为 1")
     parser.add_argument("--model", help="临时覆盖 ANTHROPIC_MODEL")
     parser.add_argument("--stream", action="store_true", help="e2e 使用流式输出并记录首字耗时")
+    parser.add_argument("--save-answers", action="store_true", help="e2e 在报告中保存问题和回复全文，便于人工检查")
     parser.add_argument("--out")
     parser.add_argument("--compare", help="与此前的报告逐用例比较")
     args = parser.parse_args(argv)
