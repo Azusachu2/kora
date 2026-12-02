@@ -212,7 +212,10 @@ const TEXT = {
        primary:"主", supporting:"辅助", queries:"路查询", results:"条资料", clarify:"先追问澄清", fallback:"降级", scores:"领域得分", reason:"路由依据",
        sources:"三路得分", firstToken:"首字", status:"状态", entitiesFound:"提取的实体", escalated:"已升级人工", unreachable:"连不上 Kora 服务",
        handoff:"固定交接流程，不调用模型。",
-       actionsTitle:"待确认操作（确认后才会执行）", confirmAction:"确认执行", rejectAction:"放弃", validUntil:"有效至", actionCall:"实际调用",
+       actionsTitle:"待确认操作（确认后才会执行）", confirmAction:"确认执行", rejectAction:"放弃", verifyAction:"核实结果", validUntil:"有效至", actionCall:"实际调用",
+       refundDone:(id, amount, status)=>`退款单 ${id}：${amount} 元，${status}`, ticketDone:id=>`工单 ${id} 已提交，人工客服会跟进`,
+       cancelDone:(id, amount)=>`订单 ${id} 已取消` + (amount ? `，${amount} 元原路退回` : ""),
+       mallStatus:{approved:"已通过，原路退回", pending_review:"商城审核中"},
        replayAction:"回放只显示对话当时记录的状态，不能操作。",
        actionStatus:{pending:"待确认", executing:"执行中", executed:"已执行", failed:"执行失败", outcome_unknown:"结果未知，请先核验", rejected:"已放弃"},
        risk:{money:"资金", permission:"权限", notification:"通知", production:"生产环境", delete:"删除", modify:"修改"}},
@@ -232,13 +235,16 @@ const TEXT = {
        primary:"primary", supporting:"supporting", queries:"queries", results:"results", clarify:"ask to clarify first", fallback:"fallback", scores:"domain scores", reason:"routing reason",
        sources:"source scores", firstToken:"first token", status:"status", entitiesFound:"entities", escalated:"escalated", unreachable:"Cannot reach Kora",
        handoff:"Fixed handoff, no model call.",
-       actionsTitle:"Pending actions (run only after you confirm)", confirmAction:"Confirm", rejectAction:"Discard", validUntil:"valid until", actionCall:"call",
+       actionsTitle:"Pending actions (run only after you confirm)", confirmAction:"Confirm", rejectAction:"Discard", verifyAction:"Check result", validUntil:"valid until", actionCall:"call",
+       refundDone:(id, amount, status)=>`Refund ${id}: ¥${amount}, ${status}`, ticketDone:id=>`Ticket ${id} opened; a human agent will follow up`,
+       cancelDone:(id, amount)=>`Order ${id} cancelled` + (amount ? `, ¥${amount} refunded` : ""),
+       mallStatus:{approved:"approved, refunded to the original method", pending_review:"under review"},
        replayAction:"Replay shows the status recorded at chat time; actions can't be taken here.",
        actionStatus:{pending:"pending", executing:"running", executed:"done", failed:"failed", outcome_unknown:"outcome unknown, check first", rejected:"discarded"},
        risk:{money:"money", permission:"permission", notification:"notification", production:"production", delete:"delete", modify:"modify"}},
 };
-const SAMPLES = {zh:["退款审核通过后多久能到账？","那如果是信用卡呢","登录失败，还被重复扣款了","一点开相册就闪退","有人正在盗刷我的卡！","你们服务真不错，谢谢"],
-                 en:["How long does a refund take after approval?","What about credit cards?","Login failed and I was charged twice","Someone is using my card right now!","Thanks, great service"]};
+const SAMPLES = {zh:["我的订单 A12345 到哪了？","订单 A12347 不想要了，帮我退款","退款审核通过后多久能到账？","登录失败，还被重复扣款了","转人工","你们服务真不错，谢谢"],
+                 en:["Where is my order A12345?","Please refund order A12347, I don't need it","How long does a refund take after approval?","Login failed and I was charged twice","Talk to a human","Thanks, great service"]};
 const PRICE = [["claude-opus-5",4,20],["claude-sonnet-5",2,10],["claude-haiku-5",.1,.5]];
 
 // ── 状态 ────────────────────────────────────────────────────────────────────
@@ -334,6 +340,7 @@ function renderActions(turn) {
       ${view.note ? `<div class="action-note ${view.bad ? "bad" : ""}">${esc(view.note)}</div>` : ""}
       ${open && S.mode === "live" ? `<div class="action-buttons"><button type="button" class="btn primary" data-do="confirm" ${view.busy ? "disabled" : ""}>${esc(t("confirmAction"))}</button>
         <button type="button" class="btn" data-do="reject" ${view.busy ? "disabled" : ""}>${esc(t("rejectAction"))}</button></div>` : ""}
+      ${view.status === "outcome_unknown" && S.mode === "live" ? `<div class="action-buttons"><button type="button" class="btn" data-do="verify" ${view.busy ? "disabled" : ""}>${esc(t("verifyAction"))}</button></div>` : ""}
       ${open && S.mode === "replay" ? `<div class="action-note">${esc(t("replayAction"))}</div>` : ""}</div>`);
     node.querySelectorAll("[data-do]").forEach(button => { button.onclick = () => decideAction(turn, draft.draft_id, button.dataset.do); });
     box.appendChild(node);
@@ -347,8 +354,16 @@ function formatArgs(args) {
 }
 
 function actionNote(view) {
-  if (view.status === "executed") return view.result == null ? "" : short(JSON.stringify(view.result), 160);
-  return view.error || (view.result == null ? "" : short(JSON.stringify(view.result), 160));
+  const result = view.result;
+  if (view.status === "executed" && result) {
+    // 商城业务结果写成一句话；其他工具的结果照原样截断显示。
+    if (result.refund_id) return t("refundDone")(result.refund_id, result.amount, t("mallStatus")[result.status] || result.status_text || result.status);
+    if (result.ticket_id) return t("ticketDone")(result.ticket_id);
+    if (result.order_id && result.status === "cancelled") return t("cancelDone")(result.order_id, result.refund && result.refund.amount);
+  }
+  if (result && result.success === false && result.error) return result.error;
+  if (view.status === "executed") return result == null ? "" : short(JSON.stringify(result), 160);
+  return view.error || (result == null ? "" : short(JSON.stringify(result), 160));
 }
 
 async function decideAction(turn, draftId, decision) {

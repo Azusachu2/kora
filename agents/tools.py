@@ -12,11 +12,12 @@
   - 人工升级摘要
   - 共享知识库 RAG
 
-订单查询、退款执行、账单修改等需要真实业务系统授权的动作不在这里伪造。
+订单、退款、工单等业务系统工具在 agents/business.py，配置了商城服务地址时才启用。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, TYPE_CHECKING, Union, Tuple
@@ -28,6 +29,10 @@ if TYPE_CHECKING:
 
 
 AgentToolHandler = Callable[["Request", Dict[str, Any]], Union[Any, Awaitable[Any]]]
+# 生成草稿前的业务预检：返回 None 通过，返回字符串为拒绝原因（例如订单已发货不能取消）。
+ActionPrecheck = Callable[["Request", Dict[str, Any]], Awaitable[Optional[str]]]
+# 执行结果核实：按 req.idempotency_key 向业务系统查询，返回 {"found": bool, "result": 执行结果}。
+ActionVerifier = Callable[["Request", Dict[str, Any]], Awaitable[Dict[str, Any]]]
 
 # 工具调用失败时 tool_result 中的 error_code；模型、轨迹和监控都按这些类别处理。
 TOOL_ERROR_CODES: Dict[str, str] = {
@@ -43,11 +48,13 @@ TOOL_ERROR_CODES: Dict[str, str] = {
     "unavailable": "工具未初始化或依赖不可用",
     "not_found": "工具不存在",
     "upstream_error": "外部服务或检索失败",
+    "business_rejected": "业务系统按订单状态、金额或归属拒绝",
     "tool_error": "工具返回失败，未细分原因",
 }
 # 出现这些错误时，本轮不应再调用同一工具。
-STOP_CALLING_CODES = frozenset({"not_allowed", "rule_violation", "duplicate", "confirmation_unavailable",
-                                "limit_exceeded", "repeated_failure", "unavailable", "not_found"})
+STOP_CALLING_CODES = frozenset({"not_allowed", "rule_violation", "business_rejected", "duplicate",
+                                "confirmation_unavailable", "limit_exceeded", "repeated_failure", "unavailable",
+                                "not_found"})
 
 
 class ToolCallError(Exception):
@@ -80,6 +87,8 @@ class AgentToolSpec:
     returns 说明成功时返回的字段 {字段名: 含义}，会附在发给模型的工具描述里；
     失败时统一返回 {"success": false, "error_code": TOOL_ERROR_CODES 中的值, "error": 说明}。
     需要网络或磁盘 I/O 的 handler 必须是 async，才受 KORA_TOOL_TIMEOUT_S 超时约束；同步 handler 只做纯计算。
+    precheck 只用于动作工具：规则校验通过后、生成草稿前查询业务系统，状态或金额不满足时不生成草稿。
+    verify 只用于动作工具：执行抛错（超时、连接中断）时按幂等键查询业务系统，确认是否已经执行。
     """
 
     name: str
@@ -92,6 +101,8 @@ class AgentToolSpec:
     rules: Tuple[ActionRule, ...] = ()
     confirm_text: Optional[Dict[str, str]] = None
     returns: Optional[Dict[str, str]] = None
+    precheck: Optional[ActionPrecheck] = None
+    verify: Optional[ActionVerifier] = None
 
     def __post_init__(self):
         if self.returns is not None:
@@ -110,10 +121,28 @@ class AgentToolSpec:
             raise ValueError(f"工具 {self.name} 含未知风险类别: {sorted(unknown)}")
         if categories and self.retry_safe:
             raise ValueError(f"工具 {self.name} 声明了风险类别，不能标记为 retry_safe=True")
+        if self.retry_safe and (self.precheck or self.verify):
+            raise ValueError(f"工具 {self.name} 是只读工具，不需要 precheck / verify")
         if not self.retry_safe and not categories:
             categories = (MODIFY,)
         object.__setattr__(self, "risk_categories", categories)
         object.__setattr__(self, "rules", tuple(self.rules))
+
+
+async def precheck_action(spec: "AgentToolSpec", req: "Request", args: Dict[str, Any], timeout_s: float) -> None:
+    """生成草稿前的业务预检；不通过时抛 ToolCallError，不生成草稿。"""
+    if spec.precheck is None:
+        return
+    try:
+        message = await asyncio.wait_for(spec.precheck(req, dict(args)), timeout_s)
+    except ToolCallError:
+        raise
+    except asyncio.TimeoutError:
+        raise ToolCallError("timeout", "业务系统预检超时，未生成草稿") from None
+    except Exception as ex:
+        raise ToolCallError("upstream_error", f"业务系统预检失败（{type(ex).__name__}），未生成草稿") from None
+    if message:
+        raise ToolCallError("business_rejected", str(message)[:200])
 
 
 def make_tool(
@@ -129,6 +158,8 @@ def make_tool(
     rules: Tuple[ActionRule, ...] = (),
     confirm_text: Optional[Dict[str, str]] = None,
     returns: Optional[Dict[str, str]] = None,
+    precheck: Optional[ActionPrecheck] = None,
+    verify: Optional[ActionVerifier] = None,
 ) -> AgentToolSpec:
     """创建带 JSON Schema 的 Agent 工具。
 
@@ -153,6 +184,8 @@ def make_tool(
         rules=tuple(rules),
         confirm_text=confirm_text,
         returns=returns,
+        precheck=precheck,
+        verify=verify,
     )
 
 

@@ -36,6 +36,7 @@ MAX_ARGS_CHARS = 8000
 MAX_RESULT_CHARS = 4000
 DECIDED_TTL_S = 7 * 86400
 EXECUTE_TIMEOUT_S = 30
+VERIFY_TIMEOUT_S = 10
 _DRAFT_ID = re.compile(r"act_[A-Za-z0-9_-]{16,64}")
 
 
@@ -188,6 +189,7 @@ def public_view(draft: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": iso(draft.get("created_at")),
         "expires_at": iso(draft.get("expires_at")),
         "decided_at": iso(draft.get("decided_at")),
+        "verified_at": iso(draft.get("verified_at")),
         "result": draft.get("result"),
         "error": draft.get("error"),
     }
@@ -334,7 +336,6 @@ class ActionService:
         return public_view(draft)
 
     async def confirm(self, draft_id: str, user_id: str, role: Optional[str]) -> Dict[str, Any]:
-        from agents.agent_orchestrator import Request
         from core.audit import AuditUnavailable
 
         try:
@@ -360,10 +361,7 @@ class ActionService:
         # 先落 executing：进程在执行中崩溃时，草稿停在该状态，不会被再次确认。
         draft.update(status="executing", decided_at=time.time())
         await self._store.save_decided(draft)
-        req = Request(message=draft["summary"], user_id=user_id, conv_id=draft["conv_id"],
-                      entities=draft.get("entities") or {}, request_id=draft["request_id"],
-                      actor_role=role, idempotency_key=draft_id,
-                      language=draft.get("language") or language.DEFAULT)
+        req = self._execution_request(draft, user_id, role)
         try:
             result = spec.handler(req, dict(draft["args"]))
             if inspect.isawaitable(result):
@@ -372,7 +370,9 @@ class ActionService:
             raise
         except Exception as ex:
             draft.update(status="outcome_unknown",
-                         error=f"{type(ex).__name__}：执行结果未知，请先核验业务系统再决定是否重新发起")
+                         error=f"{type(ex).__name__}：执行结果未知，请先核实业务系统再决定是否重新发起")
+            # 超时或连接中断时请求可能已经生效：按幂等键查一次业务系统，查到就以业务系统为准。
+            await self._check_outcome(spec, draft, req)
         else:
             failed = isinstance(result, dict) and result.get("success") is False
             draft.update(status="failed" if failed else "executed", result=_bounded(result))
@@ -380,6 +380,59 @@ class ActionService:
         await self._record("action." + draft["status"], **_audit_fields(draft, role=role, result=draft.get("result"),
                                                                          error=draft.get("error")))
         return public_view(draft)
+
+    async def verify(self, draft_id: str, user_id: str, role: Optional[str]) -> Dict[str, Any]:
+        """结果未知（或执行中途进程退出）的草稿，按幂等键向业务系统核实，不会重新执行。"""
+        try:
+            draft = await self._owned(draft_id, user_id)
+            stale = draft["status"] == "executing" and time.time() - (draft.get("decided_at") or 0) > EXECUTE_TIMEOUT_S + 30
+            if draft["status"] != "outcome_unknown" and not stale:
+                raise ActionError(409, f"草稿当前状态为 {draft['status']}，不需要核实", public_view(draft))
+            spec = self._resolve_tool(draft["agent_type"], draft["tool_name"])
+            if spec is None or getattr(spec, "verify", None) is None:
+                raise ActionError(409, "该动作不支持自动核实，请到业务系统人工核验", public_view(draft))
+            outcome = await self._check_outcome(spec, draft, self._execution_request(draft, user_id, role))
+            if outcome == "unavailable":
+                raise ActionError(503, "业务系统暂时无法核实，请稍后再试", public_view(draft))
+        except ActionError as ex:
+            await self._record("action.denied", decision="verify", draft_id=draft_id, user_id=user_id, role=role,
+                               status_code=ex.status_code, reason=ex.message)
+            raise
+        if outcome == "not_found":
+            draft.update(status="outcome_unknown", verified_at=time.time(),
+                         error="业务系统没有查到这次操作，说明尚未生效；可以稍后再核实，或重新发起")
+        await self._store.save_decided(draft)
+        await self._record("action.verified", **_audit_fields(draft, role=role, outcome=outcome,
+                                                              result=draft.get("result"), error=draft.get("error")))
+        return {**public_view(draft), "verification": outcome}
+
+    async def _check_outcome(self, spec: Any, draft: Dict[str, Any], req: Any) -> str:
+        """按幂等键查询业务系统：found（已按结果更新草稿）、not_found、unavailable 或 unsupported。"""
+        verifier = getattr(spec, "verify", None)
+        if verifier is None:
+            return "unsupported"
+        try:
+            found = await asyncio.wait_for(verifier(req, dict(draft["args"])), VERIFY_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return "unavailable"
+        if not isinstance(found, dict) or not found.get("found"):
+            return "not_found"
+        result = found.get("result")
+        failed = isinstance(result, dict) and result.get("success") is False
+        draft.update(status="failed" if failed else "executed", result=_bounded(result), error=None,
+                     verified_at=time.time())
+        return "found"
+
+    @staticmethod
+    def _execution_request(draft: Dict[str, Any], user_id: str, role: Optional[str]) -> Any:
+        """执行和核实用的请求：草稿 ID 作为业务系统幂等键。"""
+        from agents.agent_orchestrator import Request
+        return Request(message=draft["summary"], user_id=user_id, conv_id=draft["conv_id"],
+                       entities=draft.get("entities") or {}, request_id=draft["request_id"],
+                       actor_role=role, idempotency_key=draft["draft_id"],
+                       language=draft.get("language") or language.DEFAULT)
 
     async def _owned(self, draft_id: str, user_id: str) -> Dict[str, Any]:
         draft = await self._store.get(draft_id)

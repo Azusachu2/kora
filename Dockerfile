@@ -43,8 +43,8 @@ ENV KORA_EMBEDDING_DIR=/models/bge-m3
 COPY --chown=kora:kora . .
 
 # 创建必要目录，只调整运行期需要写入的目录权限，避免递归 chown 整个应用。
-RUN mkdir -p /app/data/chroma /app/logs /app/config && \
-    chown kora:kora /app/data /app/data/chroma /app/logs /app/config
+RUN mkdir -p /app/data/chroma /app/data/mall /app/logs /app/config && \
+    chown kora:kora /app/data /app/data/chroma /app/data/mall /app/logs /app/config
 USER kora
 
 EXPOSE 8000

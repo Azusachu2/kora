@@ -58,6 +58,7 @@ Kora 是面向客服场景的多 Agent 应用，提供通用咨询、技术支�
 | 标准 MCP | 通过官方 Python SDK 接入外部 MCP 服务，也将本地知识库暴露给其他 MCP 客户端。 |
 | 动态 Skills | 从 Markdown 文件加载业务规范，根据 Agent 和关键词匹配后注入提示词，支持运行时重载。 |
 | 高风险动作二次确认 | 工具分为只读查询和动作两类。每次调用前先做规则校验；涉及资金、权限、通知、生产环境、删除、修改的动作只生成草稿，用户调用确认接口后才执行，且只执行一次。 |
+| 商城业务工具 | 接入独立的模拟商城服务（订单、退款、工单）：查询直接调用，只能查到当前用户自己的数据；取消订单、退款、人工工单只生成草稿，生成前向业务系统预检状态和金额，确认后以草稿 ID 为幂等键执行，结果不明时按幂等键核实。 |
 | 访问边界 | Token 绑定身份与角色；跨域默认只允许本机页面，未启用鉴权时拒绝其他网站的写请求；部署脚本默认只绑定本机端口。 |
 | 执行边界与交付检查 | 工具声明返回字段，失败返回统一错误码；限制模型轮数、单次与单轮工具调用数，同一工具连续失败即停；会话记录目标、缺口和进展；回复前核对“声称完成”与实际执行是否一致。 |
 | 审计 | 高风险动作的生成、确认、执行、拒绝和管理员写操作写入只追加的审计记录。 |
@@ -165,7 +166,7 @@ docker compose ps
 docker compose logs -f kora
 ```
 
-根目录 Compose 启动 Kora API、Redis、ChromaDB、Prometheus 和 Nginx。**它不包含 Web 前端页面**，Nginx 在这里代理后端接口。
+根目录 Compose 启动 Kora API、模拟商城服务 `mall`、Redis、ChromaDB、Prometheus 和 Nginx。**它不包含 Web 前端页面**，Nginx 在这里代理后端接口。
 
 | 入口 | 地址 | 用途 |
 |---|---|---|
@@ -174,8 +175,15 @@ docker compose logs -f kora
 | API | `http://localhost:8000` | 后端接口地址，如 `/chat` |
 | Nginx | `http://localhost/docs` | 经反向代理访问 Swagger |
 | Prometheus | `http://localhost:9090` | 查询监控指标 |
+| 商城服务 | `http://localhost:8100/docs` | 模拟业务系统接口，调用需服务 Token，见[商城业务系统](#mall) |
 
 健康检查成功后，在 Swagger 中执行一次 `POST /chat`，确认模型也能正常调用。`/health` 不验证模型 Key、额度或模型名称。
+
+首次启动后导入仓库自带的 41 篇商城客服文档（退款、物流、发票、账户等），只需执行一次，重复执行会按标题更新而不会重复写入：
+
+```bash
+python scripts/import_knowledge.py
+```
 
 ### 4. 使用配套 Web 前端（可选）
 
@@ -496,6 +504,7 @@ make_tool("refund", "退款", {...}, refund, ["amount", "order_id"], retry_safe=
 | 规则 | 适用范围 |
 |---|---|
 | 工具自带的 `rules`（返回字符串即拒绝） | 所有工具 |
+| 工具自带的 `precheck`：异步查询业务系统，例如订单已发货不能取消、退款超过可退金额 | 动作 |
 | 参数不超过 8000 字符；一轮最多 `KORA_ACTION_MAX_DRAFTS_PER_REQUEST` 份草稿 | 动作 |
 | 必须给出金额字段（`amount` 或 `*_amount`），大于 0 且不超过 `KORA_ACTION_MAX_AMOUNT` | 资金类 |
 | 只有管理员能发起和确认，普通用户请转人工 | 权限、生产环境类 |
@@ -507,14 +516,40 @@ make_tool("refund", "退款", {...}, refund, ["amount", "order_id"], retry_safe=
 ```bash
 curl -X POST http://localhost:8000/actions/<draft_id>/confirm -H 'Authorization: Bearer <用户Token>' -H 'Content-Type: application/json' -d '{}'
 curl -X POST http://localhost:8000/actions/<draft_id>/reject  -H 'Authorization: Bearer <用户Token>' -H 'Content-Type: application/json' -d '{}'
+curl -X POST http://localhost:8000/actions/<draft_id>/verify  -H 'Authorization: Bearer <用户Token>' -H 'Content-Type: application/json' -d '{}'
 curl http://localhost:8000/actions/<draft_id> -H 'Authorization: Bearer <用户Token>'
 ```
 
 确认接口依次核对草稿归属（只能确认自己的草稿，其他人的返回 404）、状态和有效期、工具定义是否变化，按当前 Token 角色再次校验规则，用 Redis `SET NX` 保证确认和拒绝只成功一次，执行前先写入 `executing`。结果为 `executed`、`failed` 或 `outcome_unknown`：`outcome_unknown` 表示外部系统可能已经处理，需要先核验，不能再次确认。处理过的草稿保留 7 天。业务 handler 收到的 `req.idempotency_key` 是草稿 ID，可作为业务幂等键。
 
+工具提供 `verify` 时（商城业务工具都提供），执行超时或连接中断会立即按幂等键向业务系统查询一次：查到记录就以业务系统的结果为准，记为 `executed` 或 `failed`；查不到则保持 `outcome_unknown`。之后可调用 `POST /actions/{draft_id}/verify`（控制台的“核实结果”按钮）再次核实，只查询、不会重新执行，核实结果写入审计 `action.verified`。
+
 确认只能通过独立接口完成，在对话里回复“确认”不会执行，Agent 也没有确认工具，避免模型被注入的指令替用户确认。CLI 和评测入口没有确认通道，高风险工具在那里直接被拒绝。未启用鉴权时，请求体里的 `user_id` 用来标识草稿归属，仅适合本机开发。
 
 确认、拒绝、执行结果和被拒原因都写入审计记录（见下文“审计记录”）。确认请求的审计写入失败时不执行动作，返回 503，保证不会有无记录的执行。
+
+<a id="mall"></a>
+
+### 商城业务系统
+
+`mall/app.py` 是一个独立的模拟商城服务（Compose 中的 `kora-mall` 容器，SQLite 存在命名卷 `mall-data`），提供订单、退款、取消订单和人工工单接口，用来跑通“草稿 → 确认 → 执行 → 审计 → 核实”的完整链路。Kora 通过 `KORA_MALL_URL` 和服务 Token 调用它（`agents/business.py`），不配置 `KORA_MALL_URL` 时不启用这些工具。
+
+| 工具 | 类型 | 可用角色 | 说明 |
+|---|---|---|---|
+| `get_order` | 查询 | General、Billing | 订单状态、商品、金额、可退金额、物流 |
+| `list_my_orders` | 查询 | General、Billing | 最近订单，用户没给订单号时确认是哪一单 |
+| `get_refund_status` | 查询 | General、Billing | 退款记录与进度 |
+| `cancel_order` | 动作 · 修改 | General、Billing | 只能取消未发货订单，已付款项原路退回 |
+| `request_refund` | 动作 · 资金 | General、Billing | 金额不超过可退金额；未发货直接通过，已发货进入审核 |
+| `create_ticket` | 动作 · 通知 | Escalation | 转人工时自动生成工单草稿，内容来自用户原话和已提取的字段 |
+
+- **身份与归属**：用户身份是 Kora 鉴权后的 `user_id`，通过 `X-Kora-User` 传给商城，模型参数里没有用户字段。他人的订单与不存在一样返回“不存在或不属于当前账号”。
+- **预检**：动作在生成草稿前先查询订单，状态不允许或金额超出时直接拒绝（错误码 `business_rejected`），不会出现确认后才失败的草稿。
+- **幂等与核实**：执行时以草稿 ID 作为 `Idempotency-Key`；同一 key 重放返回首次结果，key 相同但内容不同返回 409。`GET /requests/{key}` 返回该 key 的处理结果，Kora 据此核实结果未知的动作。连接都没建立时视为未提交；读超时、连接中断、5xx 视为结果未知。
+- **演示数据**：首次启动为 `MALL_SEED_USERS`（默认 `console_user,demo_user,u1`）各生成三笔订单。控制台用户 `console_user` 的订单为 `A12345`（运动鞋 299 元，已发货）、`A12346`（T 恤 89 元，已签收）、`A12347`（蓝牙耳机 159 元，待发货）；`demo_user`、`u1` 依次为 `B…`、`C…`。
+- **直接查看数据**：`curl http://localhost:8100/orders -H "Authorization: Bearer kora-mall-dev" -H "X-Kora-User: console_user"`。服务 Token 来自 `.env` 的 `MALL_API_TOKEN`（默认 `kora-mall-dev`），对外部署请改成随机长字符串。重置演示数据：`docker compose down mall && docker volume rm kora_mall-data && docker compose up -d mall`。
+
+接入真实业务系统时，按 `agents/business.py` 的方式实现工具：查询工具只读；动作工具声明风险类别、`confirm_text`、`precheck` 和 `verify`，业务系统以草稿 ID 做幂等并提供按幂等键查询结果的接口。
 
 <a id="agent-boundaries"></a>
 
@@ -525,7 +560,7 @@ curl http://localhost:8000/actions/<draft_id> -H 'Authorization: Bearer <用户T
 | error_code | 含义 | 模型应如何处理 |
 |---|---|---|
 | `invalid_args` | 参数不符合 Schema 或工具要求 | 修正参数后可再试一次 |
-| `not_allowed` / `rule_violation` / `duplicate` / `confirmation_unavailable` | 不在白名单、规则不通过、重复动作、没有确认通道 | 不再调用，按 `error` 说明边界 |
+| `not_allowed` / `rule_violation` / `business_rejected` / `duplicate` / `confirmation_unavailable` | 不在白名单、规则不通过、业务系统按状态或金额拒绝、重复动作、没有确认通道 | 不再调用，按 `error` 说明边界 |
 | `limit_exceeded` / `repeated_failure` | 超过调用上限、同一工具已连续失败两次 | 不再调用，根据已有信息回答 |
 | `timeout` / `upstream_error` / `circuit_open` / `unavailable` | 超时、外部失败、熔断、依赖不可用 | 说明暂时无法查询，不编造结果 |
 | `not_found` / `tool_error` | 工具不存在、工具返回失败但未细分 | 不再调用 |
@@ -576,6 +611,7 @@ curl "http://localhost:8000/admin/audit?limit=50&event=action." -H "Authorizatio
 - 同名不同来源的文档应指定不同 `document_id`。同批次相同身份保留最后一个版本。
 - 文档会切片、向量化；更新会删除多余旧片段，并使相关检索缓存失效。接口返回的数量是**片段数**。
 - `POST /knowledge/upload` 支持 txt、md、json，单文件最大 10 MB；JSON 格式可在 Swagger 查看。
+- `python scripts/import_knowledge.py` 把 JSONL 文件（每行一个 `title`、`content`）分批提交到 `/knowledge/add`，默认导入 `evaluation/datasets/retrieval_corpus.jsonl` 的 41 篇文档；`--url`、`--token`（或环境变量 `KORA_ADMIN_TOKEN`）指定地址和管理员 Token，`--dry-run` 只校验文件。
 - `GET /knowledge/stats` 查看片段总数。
 - `POST /search` 使用查询参数 `query`、`top_k`，用于独立验证检索效果，不需要先经过 Agent 路由。
 - `query` 最多 2000 字符，`top_k` 范围为 1–20；检索结果保留文档 ID、内容版本和片段位置。
@@ -869,6 +905,7 @@ Authorization: Bearer <Kora访问Token>
 | 评测基线 | 项目 `data/eval/`。 |
 | Skills 与 MCP 配置 | 项目 `skills/` 和 `config/mcp_servers.json`。 |
 | Prometheus 时序数据 | 命名卷 `prometheus-data`。 |
+| 商城订单、退款、工单和幂等记录 | 命名卷 `mall-data`（SQLite）。 |
 
 常用管理命令：
 
@@ -887,7 +924,7 @@ docker compose down
 - 知识库写入锁是进程内锁，多副本同时导入需要另行协调；ChromaDB 的更新和删除不是跨进程原子事务。
 - 重试回执避免已完成聊天重复写入，但无法保证进程崩溃前后的模型调用恰好执行一次。
 - 当前知识库是共享库，用户会话隔离不等于知识库按租户隔离。接入真实业务数据时，应按实际访问范围扩展权限模型。
-- 目前没有接入真实业务的动作工具，二次确认流程由测试中的示例工具验证。接入时业务系统应以草稿 ID 做幂等并提供结果查询，否则 `outcome_unknown` 只能人工核对。控制台已提供确认 / 放弃按钮；配套前端暂未提供，需调用 `/actions` 接口。
+- 商城服务是演示用的模拟业务系统（单实例 SQLite，不含支付渠道和物流对接），用于验证完整的动作链路；接入真实业务时替换成对应系统的接口。控制台已提供确认、放弃和核实结果按钮；配套前端暂未提供，需调用 `/actions` 接口。
 
 <a id="faq"></a>
 
@@ -921,6 +958,8 @@ agents/agent_orchestrator.py    Agent 执行、主辅路由和回复合成
 agents/tools.py                Agent 工具封装（只读 / 动作分类）
 agents/actions.py              高风险动作：规则校验、草稿存储、确认执行
 agents/delivery.py             交付检查：完成性声明、证据和目标状态
+agents/business.py             商城业务工具：订单查询、退款、取消订单、工单（预检、幂等、核实）
+mall/app.py                    模拟商城业务系统（独立容器，SQLite）
 core/intent_recognizer.py      三路意图识别与领域融合
 core/embedding.py              本地多语言向量模型、集合包装与迁移
 core/llm_utils.py              模型调用、流式累积和辅助模型选择
@@ -945,6 +984,7 @@ evaluation/datasets/           基准数据集
 evaluation/baselines/          离线基线报告
 evaluation/few_shot.py         Judge 评分校准示例
 evaluation/jobs.py             异步评测任务队列
+scripts/import_knowledge.py    把 JSONL 文档批量导入运行中的知识库
 config/                        MCP、Nginx、Prometheus 配置
 skills/                        业务处理规范
 tests/                         单元测试与集成检查

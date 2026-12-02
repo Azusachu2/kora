@@ -49,6 +49,7 @@ _eval_tool_manager = None
 _skill_manager = None
 _profile_updater = None
 _mcp_client = None
+_mall_client = None             # 商城业务系统客户端，未配置 KORA_MALL_URL 时为 None
 from evaluation.jobs import EvaluationJobs
 _eval_jobs = EvaluationJobs()
 _stream_turns: set = set()      # 正在执行的流式对话；客户端断开后仍会执行完并入库
@@ -73,7 +74,7 @@ def _anthropic_cfg() -> Dict[str, Any]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _eval_orchestrator, _eval_tool_manager, _orchestrator, _memory, _tool_manager, _monitor, _evaluator, _skill_manager, _profile_updater, _mcp_client
+    global _eval_orchestrator, _eval_tool_manager, _orchestrator, _memory, _tool_manager, _monitor, _evaluator, _skill_manager, _profile_updater, _mcp_client, _mall_client
 
     from core.access import identity
     identity("")  # 启动时验证生产鉴权配置
@@ -178,6 +179,9 @@ async def lifespan(app: FastAPI):
     mcp_config = pathlib.Path(os.getenv("MCP_SERVERS_CONFIG", str(pathlib.Path(_ROOT) / "config/mcp_servers.json")))
     enabled = os.getenv("MCP_EXTERNAL_ENABLED", "true").lower() in {"1", "true", "yes"}
     _mcp_client = StandardMCPClient(_tool_manager, load_servers(mcp_config) if enabled else [], _refresh_agent_tools)
+    from agents.business import mall_from_env
+    _mall_client = mall_from_env()
+    logger.info("商城业务工具：%s", "已启用" if _mall_client else "未配置 KORA_MALL_URL，不启用")
     _refresh_agent_tools()
     await _mcp_client.start()
 
@@ -223,6 +227,8 @@ async def lifespan(app: FastAPI):
             await _eval_jobs.close()
             await _profile_updater.close()
             await _mcp_client.close()
+            if _mall_client is not None:
+                await _mall_client.close()
             await _monitor.stop()
             if _memory is not None:
                 await _memory.close()
@@ -241,6 +247,10 @@ def _refresh_agent_tools():
         tools = build_shared_rag_tools(_tool_manager)
         if _mcp_client is not None:
             tools.update(_mcp_client.agent_tools())
+        if _mall_client is not None:
+            # 业务工具只给线上编排器；评测编排器不连业务系统，避免评测读写真实订单。
+            from agents.business import build_business_tools
+            tools.update(build_business_tools(_mall_client))
         _orchestrator.set_shared_tools(tools)
     if _eval_orchestrator is not None:
         from dataclasses import replace
@@ -680,6 +690,13 @@ async def confirm_action(draft_id: str, body: ActionDecisionInput, http_request:
     """用户二次确认后执行草稿；执行前再次做规则校验，同一草稿只能执行一次。"""
     actor, role = _action_actor(http_request, body.user_id)
     return await _run_action(_action_service().confirm(draft_id, actor, role))
+
+
+@app.post("/actions/{draft_id}/verify", tags=["Actions"])
+async def verify_action(draft_id: str, body: ActionDecisionInput, http_request: HTTPRequest):
+    """执行结果未知时按幂等键向业务系统核实，不会重新执行。"""
+    actor, role = _action_actor(http_request, body.user_id)
+    return await _run_action(_action_service().verify(draft_id, actor, role))
 
 
 @app.post("/actions/{draft_id}/reject", tags=["Actions"])

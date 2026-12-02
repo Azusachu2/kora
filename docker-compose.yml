@@ -1,5 +1,6 @@
 # Kora 智能客服系统 — Docker Compose 服务编排
 # 三级记忆架构：Redis（工作记忆）+ ChromaDB（情景记忆 + 用户画像）
+# mall 是模拟商城业务系统（订单、退款、工单），有自己的 SQLite 数据卷
 
 # 固定项目名，避免换文件夹名后数据卷被当成新的。
 name: kora
@@ -70,6 +71,32 @@ services:
       retries: 3
       start_period: 10s
 
+  # ── 模拟商城业务系统（订单、退款、工单），Kora 的业务工具调用它 ─────────────────
+  mall:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    container_name: kora-mall
+    command: ["python", "-m", "uvicorn", "mall.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8100"]
+    ports:
+      - "127.0.0.1:8100:8100"
+    environment:
+      - MALL_API_TOKEN=${MALL_API_TOKEN:-kora-mall-dev}
+      - MALL_DB_PATH=/app/data/mall/mall.db
+      - MALL_SEED_USERS=${MALL_SEED_USERS:-console_user,demo_user,u1}
+    volumes:
+      - mall-data:/app/data/mall
+    restart: unless-stopped
+    networks:
+      - kora-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=5).read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
   # ── Kora 主应用 ─────────────────────────────────────────────────────────
   kora:
     build:
@@ -87,6 +114,8 @@ services:
       - CHROMA_PERSIST_DIRECTORY=/app/data/chroma
       - EVAL_BASELINE_PATH=/app/data/eval/baseline.json
       - KORA_SKILLS_DIR=/app/skills
+      - KORA_MALL_URL=http://mall:8100
+      - KORA_MALL_TOKEN=${MALL_API_TOKEN:-kora-mall-dev}
     volumes:
       - ./data/chroma:/app/data/chroma
       - ./data/eval:/app/data/eval
@@ -97,6 +126,8 @@ services:
       redis:
         condition: service_healthy
       chromadb:
+        condition: service_healthy
+      mall:
         condition: service_healthy
     restart: unless-stopped
     networks:
@@ -147,3 +178,4 @@ volumes:
   chromadb-data:
   prometheus-data:
   nginx-logs:
+  mall-data:
