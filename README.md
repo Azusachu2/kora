@@ -136,6 +136,12 @@ cp .env.example .env
 
 Windows PowerShell 可使用 `Copy-Item .env.example .env`。已有 `.env` 时直接编辑，保留原配置。
 
+`REDIS_PASSWORD` 和 `MALL_API_TOKEN` 没有默认值，必须填写，否则 `docker compose up` 会直接报错退出。各生成一个随机值填进去：
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(24))"
+```
+
 至少核对下面这些值：
 
 ```dotenv
@@ -146,7 +152,9 @@ ANTHROPIC_API_KEY=替换为该模型服务的Key
 
 # 本地演示模式
 KORA_ENV=development
-REDIS_PASSWORD=kora123
+# 必填，没有默认值；用 python -c "import secrets; print(secrets.token_urlsafe(24))" 各生成一个
+REDIS_PASSWORD=替换为随机密码
+MALL_API_TOKEN=替换为随机Token
 
 # Docker 网络内的 ChromaDB 地址
 CHROMA_HOST=chromadb
@@ -277,7 +285,7 @@ docker compose up -d --force-recreate kora
 docker compose up -d --build kora
 ```
 
-修改 Redis 密码时，需要同时更新 Redis 和应用，可执行 `docker compose up -d --force-recreate redis kora`。只执行 `restart` 不会重新读取容器的 `.env`。
+修改 Redis 密码时，需要同时更新 Redis 和应用，可执行 `docker compose up -d --force-recreate redis kora`；修改 `MALL_API_TOKEN` 时执行 `docker compose up -d --force-recreate mall kora`。数据保存在数据卷里，换密码不会丢失。只执行 `restart` 不会重新读取容器的 `.env`。
 
 从前端目录部署时，使用对应的服务名和配置来源：
 
@@ -551,7 +559,7 @@ curl http://localhost:8000/actions/<draft_id> -H 'Authorization: Bearer <用户T
 - **预检**：动作在生成草稿前先查询订单，状态不允许或金额超出时直接拒绝（错误码 `business_rejected`），不会出现确认后才失败的草稿。
 - **幂等与核实**：执行时以草稿 ID 作为 `Idempotency-Key`；同一 key 重放返回首次结果，key 相同但内容不同返回 409。`GET /requests/{key}` 返回该 key 的处理结果，Kora 据此核实结果未知的动作。连接都没建立时视为未提交；读超时、连接中断、5xx 视为结果未知。
 - **演示数据**：首次启动为 `MALL_SEED_USERS`（默认 `console_user,demo_user,u1`）各生成三笔订单。控制台用户 `console_user` 的订单为 `A12345`（运动鞋 299 元，已发货）、`A12346`（T 恤 89 元，已签收）、`A12347`（蓝牙耳机 159 元，待发货）；`demo_user`、`u1` 依次为 `B…`、`C…`。
-- **直接查看数据**：`curl http://localhost:8100/orders -H "Authorization: Bearer kora-mall-dev" -H "X-Kora-User: console_user"`。服务 Token 来自 `.env` 的 `MALL_API_TOKEN`（默认 `kora-mall-dev`），对外部署请改成随机长字符串。重置演示数据：`docker compose down mall && docker volume rm kora_mall-data && docker compose up -d mall`。
+- **直接查看数据**：`curl http://localhost:8100/orders -H "Authorization: Bearer <MALL_API_TOKEN>" -H "X-Kora-User: console_user"`。服务 Token 是 `.env` 的 `MALL_API_TOKEN`，没有默认值。重置演示数据：`docker compose down mall && docker volume rm kora_mall-data && docker compose up -d mall`。
 
 接入真实业务系统时，按 `agents/business.py` 的方式实现工具：查询工具只读；动作工具声明风险类别、`confirm_text`、`precheck` 和 `verify`，业务系统以草稿 ID 做幂等并提供按幂等键查询结果的接口。
 
@@ -862,7 +870,7 @@ docker compose up -d redis chromadb
 原生 Python 进程无法通过 Docker 服务名访问存储，在 `.env` 中改成宿主机地址：
 
 ```dotenv
-REDIS_URL=redis://:kora123@localhost:6379/0
+REDIS_URL=redis://:<REDIS_PASSWORD>@localhost:6379/0
 CHROMA_HOST=localhost
 CHROMA_PORT=8001
 CHROMA_PERSIST_DIRECTORY=./data/chroma
@@ -906,7 +914,7 @@ KORA_ENV=production
 KORA_API_TOKENS='{"替换为至少24字符的随机用户Token":{"user_id":"u1","role":"user"},"替换为至少24字符的随机管理员Token":{"user_id":"admin","role":"admin"}}'
 ```
 
-用独立随机值替换示例中的 Token，可通过 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。生产模式缺少或配置无效时启动失败。客户端发送：
+用独立随机值替换示例中的 Token，可通过 `python -c "import secrets; print(secrets.token_urlsafe(32))"` 生成。生产模式缺少或配置无效时启动失败。生产模式下，Redis 密码（`REDIS_URL` 中的密码）和商城服务 Token 为空、少于 16 个字符或使用 `kora123` 等仓库里出现过的默认值时，同样拒绝启动；开发模式只在日志中警告。客户端发送：
 
 ```http
 Authorization: Bearer <Kora访问Token>

@@ -37,7 +37,7 @@ services:
       LLM_FALLBACK_ENABLED: "false"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-kora123}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?请在 .env 设置 REDIS_PASSWORD}
       CHROMA_HOST: http://chromadb
       CHROMA_PORT: "8000"
       KORA_DATA_DIR: /app/data/java

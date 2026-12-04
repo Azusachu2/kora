@@ -1,0 +1,55 @@
+# 每次推送到 main 和每个 Pull Request 自动运行测试。
+# 测试不调用模型、不需要任何 Key：模型、Redis 都用替身，ChromaDB 用本地临时库。
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Run tests
+        env:
+          INTENT_EMBEDDING_PROVIDER: local
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m pytest -q -p no:cacheprovider tests
+
+  compose-config:
+    # 只校验 docker-compose 配置能解析、密钥没有默认值，不构建镜像。
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compose refuses to start without secrets
+        run: |
+          cp .env.example .env
+          if docker compose config --quiet 2>/dev/null; then
+            echo "docker compose 在没有设置 REDIS_PASSWORD / MALL_API_TOKEN 时不应通过"; exit 1
+          fi
+      - name: Compose config is valid with secrets
+        env:
+          REDIS_PASSWORD: ci-only-redis-password
+          MALL_API_TOKEN: ci-only-mall-token
+        run: docker compose config --quiet

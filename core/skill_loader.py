@@ -106,9 +106,9 @@ class SkillManager:
                 if skill is not None:
                     loaded.append(skill)
             except Exception as ex:
-                msg = f"{path}: {ex}"
-                errors.append(msg)
-                logger.warning(f"Skill 加载失败: {msg}")
+                logger.warning(f"Skill 加载失败: {path}: {ex}")
+                # 接口返回的错误只带相对路径，不暴露服务器目录。
+                errors.append(f"{self._relative(path)}: {self._hide_root(str(ex))}")
 
         self._skills = loaded
         self._errors = errors
@@ -172,13 +172,27 @@ class SkillManager:
         )
 
     def summary(self) -> Dict[str, Any]:
-        """返回 Skill 管理器状态，用于 /skills 接口和排障。"""
+        """返回 Skill 管理器状态，用于 /skills 接口和排障。
+
+        普通用户也能访问 /skills，所以只给出相对 Skill 目录的路径，不包含服务器上的绝对目录；
+        完整路径只写在启动日志里。
+        """
         return {
-            "root_dir": str(self.root_dir),
             "count": len(self._skills),
-            "skills": [skill.to_summary() for skill in self._skills],
+            "skills": [{**skill.to_summary(), "path": self._relative(skill.path)} for skill in self._skills],
             "errors": self.errors,
         }
+
+    def _relative(self, path: Any) -> str:
+        try:
+            return Path(path).resolve().relative_to(self.root_dir).as_posix()
+        except (ValueError, OSError):
+            return Path(str(path)).name
+
+    def _hide_root(self, text: str) -> str:
+        for root in {str(self.root_dir), self.root_dir.as_posix()}:
+            text = text.replace(root, "<skills>")
+        return text
 
     def _log_loaded_skills(self) -> None:
         """在控制台输出醒目的 Skill 加载结果，方便启动和热加载时确认生效状态。"""

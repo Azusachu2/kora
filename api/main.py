@@ -76,8 +76,11 @@ def _anthropic_cfg() -> Dict[str, Any]:
 async def lifespan(app: FastAPI):
     global _eval_orchestrator, _eval_tool_manager, _orchestrator, _memory, _tool_manager, _monitor, _evaluator, _skill_manager, _profile_updater, _mcp_client, _mall_client
 
-    from core.access import identity
+    from core.access import check_secrets, identity
     identity("")  # 启动时验证生产鉴权配置
+    weak = check_secrets()  # production 模式下弱密钥直接拒绝启动
+    if weak:
+        logger.warning("%s 为空、使用默认值或过短，只适合本机开发", "、".join(weak))
 
     from agents.agent_orchestrator import AgentOrchestrator, Request, build_shared_rag_tools
     from core.intent_recognizer import IntentRecognizer
