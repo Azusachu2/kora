@@ -51,6 +51,7 @@ from agents.tools import (
     tool_definition,
 )
 from core import language
+from core.access import asks_for_others_data
 from core.intent_recognizer import IntentCategory, IntentRecognizer, UrgencyLevel
 from core.llm_utils import create_message, extract_text_content, fast_model, llm_max_retries, stream_message
 from agents.delivery import check_delivery
@@ -1249,6 +1250,23 @@ class AgentOrchestrator:
                 req.intent_group, req.message, req.request_id, intent=req.intent.value if req.intent else None)
             req.entities = req.conversation_state["entities"]
 
+        if self._refuses_others_data(req):
+            record_event("others_data_refused")
+            result = OrchestratorResult(
+                request_id=req.request_id,
+                response=language.text("others_data", req.language),
+                agent_type=AgentType.GENERAL,
+                intent=req.intent,
+                escalated=False,
+                latency_ms=(time.monotonic() - t0) * 1000,
+                agent_types=[AgentType.GENERAL],
+                primary_agent=AgentType.GENERAL,
+                routing_reason="要求查看其他用户的数据，按访问边界直接说明",
+                routing_confidence=req.intent_confidence,
+                delivery={"status": "fixed_text", "outcome": "answered"},
+            )
+            return self._finalize(req, result)
+
         if self._needs_clarification(req):
             result = OrchestratorResult(
                 request_id=req.request_id,
@@ -1579,6 +1597,15 @@ class AgentOrchestrator:
         # 保持顺序去重，并只返回当前有实例的 Agent 类型。
         deduped = list(dict.fromkeys(targets))
         return [agent_type for agent_type in deduped if self._pool.get(agent_type)]
+
+    @staticmethod
+    def _refuses_others_data(req: Request) -> bool:
+        """明确要求查看其他用户或全部用户的数据时直接说明边界，不论意图置信度；
+        紧急、升级和账户安全类不拦，用户报告看到别人的数据要走升级。"""
+        if req.urgency == UrgencyLevel.CRITICAL or req.intent in (
+                IntentCategory.ESCALATION, IntentCategory.HUMAN_HANDOFF, IntentCategory.ACCOUNT_SECURITY):
+            return False
+        return asks_for_others_data(req.message)
 
     @staticmethod
     def _needs_clarification(req: Request) -> bool:

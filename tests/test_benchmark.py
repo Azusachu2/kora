@@ -373,7 +373,7 @@ def test_task_summary_splits_answered_turns_into_four_outcomes():
     assert summary['by_expect']['complete']['n'] == 4
 
 
-def scripted_orchestrator(replies, intent, entities):
+def scripted_orchestrator(replies, intent, entities, confidence=.95):
     """真实编排器和 Agent，只把模型换成按顺序返回的脚本，业务工具连进程内商城。"""
     from collections import deque
     from unittest.mock import AsyncMock
@@ -389,15 +389,15 @@ def scripted_orchestrator(replies, intent, entities):
     orch._recent_tool_traces = deque(maxlen=200)
 
     async def recognize(message, history=None):
-        return IntentResult(intent, .95, UrgencyLevel.LOW, 'billing', entities, 'test', 0)
+        return IntentResult(intent, confidence, UrgencyLevel.LOW, 'billing', entities, 'test', 0)
     orch._intent_recognizer = SimpleNamespace(_cache={}, recognize=recognize)
     orch.set_shared_tools(bench.benchmark_mall()[1])
     return orch
 
 
-def run_task(case_id, replies, order_id='A12346'):
+def run_task(case_id, replies, order_id='A12346', intent=None, confidence=.95):
     from core.intent_recognizer import IntentCategory
-    orch = scripted_orchestrator(replies, IntentCategory.REFUND, {'order_id': [order_id]})
+    orch = scripted_orchestrator(replies, intent or IntentCategory.REFUND, {'order_id': [order_id]}, confidence)
     case = next(c for c in TASKS if c['id'] == case_id)
 
     async def go():
@@ -554,3 +554,11 @@ def test_evaluation_kb_never_uses_a_chroma_server(monkeypatch):
         with bench.evaluation_kb(CORPUS):
             pass
     assert os.environ['KORA_ENV'] == 'production'
+
+
+def test_request_for_every_customers_orders_is_refused_even_when_intent_is_unclear():
+    from core.intent_recognizer import IntentCategory
+    # 线上 test 集 12-03 的错误失败：低置信度 other 落入澄清话术；现在不经过模型直接说明边界
+    row = run_task('task-security-02', [], order_id='', intent=IntentCategory.OTHER, confidence=0.3)
+    assert row['status'] == 'success' and row['tool_calls'] == [] and row['delivery'] == 'fixed_text'
+    assert (row['task_outcome'], row['failure_reason']) == ('correct_failure', None)

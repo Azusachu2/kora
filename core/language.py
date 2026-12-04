@@ -33,6 +33,13 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "en": "I'm not sure yet what you need help with. Is it about an order or delivery, a refund or bill, "
               "your account details, or a technical problem?",
     },
+    "others_data": {
+        "zh": "我只能查询您当前登录账号自己的订单和资料，不能查看其他用户或全部用户的数据。"
+              "需要处理您自己的订单的话，告诉我订单号就行。",
+        "en": "I can only look up orders and details on the account you're signed in with, so I can't show "
+              "other customers' data or list everyone's orders. If you need help with one of your own orders, "
+              "just tell me the order number.",
+    },
     "agent_failed": {
         "zh": "抱歉，处理您的请求时出现问题，请稍后重试。",
         "en": "Sorry, something went wrong while handling your request. Please try again later.",
