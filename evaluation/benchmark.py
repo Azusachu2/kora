@@ -1,4 +1,4 @@
-"""基准评测：意图与路由、知识库检索、端到端耗时。
+"""基准评测：意图与路由、知识库检索、端到端耗时、任务完成。
 
 在项目根目录运行：
   python -m evaluation.benchmark intent                    # 不调用模型：向量 + 关键词降级路径、实体、紧急度、路由
@@ -7,6 +7,7 @@
   python -m evaluation.benchmark retrieval --lang en       # 英文查询检索同一份中文语料
   python -m evaluation.benchmark retrieval --mode live     # 改写 → 召回 → 重排，产生费用
   python -m evaluation.benchmark e2e --mode live --limit 30 --stream
+  python -m evaluation.benchmark task --mode live          # 任务完成：完整完成 / 部分完成 / 正确失败 / 错误失败，产生费用
   常用参数：--split dev|test|all  --reps 3  --out a.json  --compare evaluation/baselines/intent-offline.json
 
 调优只看 dev，最后用 test 报一次数。两者按标签和意图随机分层，划分与得分无关。
@@ -49,11 +50,13 @@ DATASETS = ROOT / "evaluation" / "datasets"
 ALWAYS_SCORED = ("order_id", "amount", "error_code")
 MODES = {"intent": ("offline", "live", "oracle", "majority"),
          "retrieval": ("vector", "lexical", "live", "oracle", "null"),
-         "e2e": ("live",)}
-# 逐用例可比较的二值指标
+         "e2e": ("live",),
+         "task": ("live",)}
+# 逐用例可比较的二值指标；task 的 handled 指完整完成或正确失败
 BINARY = {"intent": ("ok", "ok_lenient", "entity_ok", "critical_ok", "route_ok", "route_gold_ok"),
           "retrieval": ("hit1", "hit5", "answer5"),
-          "e2e": ("success",)}
+          "e2e": ("success",),
+          "task": ("full", "handled")}
 TOP_K = 5
 _observed = contextvars.ContextVar("benchmark_observed", default=None)
 
@@ -530,10 +533,14 @@ def tool_manager_for(kb, cfg):
 
 # ── 端到端耗时 ────────────────────────────────────────────────────────────────
 
-async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, stream=False, save_answers=False):
-    """编排层完整一轮（不含 HTTP 与记忆），看耗时、调用次数、token、回复长度、交付检查和执行状态，不评价回答质量。
+async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, stream=False, save_answers=False,
+                  prepare=None):
+    """编排层完整一轮（不含 HTTP 与记忆），看耗时、调用次数、token、回复长度、工具调用质量、交付检查和执行状态，
+    不评价回答质量。
 
+    这里的 success 只表示这一轮没出错、产出了回复，不等于任务完成；任务完成率见 task 套件。
     save_answers=True 时在报告中保存回复全文，便于人工检查篇幅和交付检查是否误判。
+    prepare(case, req) 在执行前调整请求，例如接上草稿创建函数、注入商城故障（task 套件使用）。
     """
     gate = asyncio.Semaphore(concurrency)
 
@@ -545,16 +552,29 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
             with observe() as calls:
                 started = time.monotonic()
                 emitter = Emitter() if stream else None
-                req = Request(message=case["message"], user_id="benchmark", conv_id=f"{case['id']}-{rep}",
+                req = Request(message=case["message"], user_id=case.get("user", "benchmark"), conv_id=f"{case['id']}-{rep}",
                               context=context, history=history, conversation_state={}, emit=emitter)
+                if prepare:
+                    prepare(case, req)
                 try:
                     result = await asyncio.wait_for(orchestrator.run(req), timeout)
                     delivery = getattr(result, "delivery", None) or {}
+                    traces = getattr(result, "tool_traces", None) or []
                     row.update(status=result.status, agents=[a.value for a in result.agent_types],
                                tools=result.tools_used, answer_chars=len(result.response),
                                delivery=delivery.get("status"), outcome=delivery.get("outcome"),
                                unbacked_claims=delivery.get("unbacked_claims", []),
-                               prefetched=sum(t.get("results", 0) for t in getattr(result, "tool_traces", []) if t.get("event") == "knowledge_prefetch"))
+                               escalated=bool(getattr(result, "escalated", False)),
+                               # 识别出的意图和置信度：低置信度的 other 会直接返回固定的澄清话术，不经过 Agent。
+                               intent=req.intent.value if getattr(req, "intent", None) else None,
+                               intent_confidence=round(float(getattr(req, "intent_confidence", 0) or 0), 3),
+                               # 真正执行并成功返回的工具（不含只生成草稿的高风险动作），用来核对回答有没有依据。
+                               tools_ok=sorted({t["tool_name"] for t in traces if t.get("tool_name")
+                                                and t.get("result_success") is True and not t.get("requires_confirmation")}),
+                               drafts=[{"tool": d["tool_name"], "args": d["args"]}
+                                       for d in getattr(result, "pending_actions", None) or []],
+                               prefetched=sum(t.get("results", 0) for t in traces if t.get("event") == "knowledge_prefetch"),
+                               **tool_call_fields(traces))
                     if save_answers:
                         row.update(message=case["message"], answer=result.response)
                     if emitter:
@@ -571,6 +591,9 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
                     row.update(status="timeout", agents=[], tools=[])
                 except Exception as ex:     # 单例异常不应丢掉已付费的其他结果
                     row.update(status=f"error:{type(ex).__name__}", agents=[], tools=[])
+                if save_answers:
+                    row.setdefault("message", case["message"])
+                    row.setdefault("answer", "")
                 row.update(latency_ms=round((time.monotonic() - started) * 1000, 1), **usage_fields(calls))
                 row["stages"] = dict(collections.Counter(c["stage"] for c in performance_snapshot()["llm_calls"]))
                 row["tokens_by_model"] = model_usage()
@@ -584,6 +607,55 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
         orchestrator._intent_recognizer._cache.clear()      # 每轮独立，避免命中上一轮缓存
         rows += await asyncio.gather(*(one(case, rep) for case in cases))
     return rows
+
+
+# ── 工具调用质量 ──────────────────────────────────────────────────────────────
+#
+# 只统计模型发起的调用（有 tool_use_id），不含系统预取和转人工时自动生成的工单草稿。
+#   重复调用：同一轮里工具名和参数都与之前某次调用相同
+#   无效调用：模型自己的错误导致没有执行——工具不存在或不在白名单、参数不合法、违反动作规则、超过调用上限、
+#            对连续失败的工具继续调用、重复生成同一草稿
+#   业务拒绝：调用本身合法，商城按业务规则拒绝（如已发货不能取消），单独计数，不算无效
+#   系统失败：超时、商城不可用等，不算模型的错
+
+INVALID_CALL_CODES = ("not_allowed", "invalid_args", "rule_violation", "limit_exceeded", "repeated_failure", "duplicate")
+REJECTED_CALL_CODES = ("business_rejected",)
+
+
+def tool_call_fields(traces):
+    calls, seen = [], {}
+    for trace in traces:
+        if not trace.get("tool_name") or not trace.get("tool_use_id"):
+            continue
+        args = trace.get("input") or {}
+        key = json.dumps([trace["tool_name"], args], sort_keys=True, ensure_ascii=True, default=str)
+        code = trace.get("error_code")
+        kind = ("invalid" if code in INVALID_CALL_CODES else "rejected" if code in REJECTED_CALL_CODES
+                else "system" if code else "ok")
+        # repeat_of 记下首次调用的 Agent：与本次相同说明同一个 Agent 反复调用，不同说明并行的 Agent 各查了一遍。
+        calls.append({"tool": trace["tool_name"], "args": args, "error": code, "kind": kind, "agent": trace.get("agent_type"),
+                      "repeat": key in seen, "repeat_of": seen.get(key)})
+        seen.setdefault(key, trace.get("agent_type"))
+    return {"tool_calls": calls, "duplicate_calls": sum(c["repeat"] for c in calls),
+            "invalid_calls": sum(c["kind"] == "invalid" for c in calls)}
+
+
+def tool_call_summary(rows):
+    """按调用计：重复调用率、无效调用率，另列业务拒绝和系统失败；同时给出出现过重复/无效调用的轮次。"""
+    calls = [c for r in rows for c in r.get("tool_calls") or []]
+
+    def share(k):
+        return {"rate": round(k / len(calls), 4) if calls else None, "n": len(calls), "ci95": wilson(k, len(calls))}
+    return {"agent_tool_calls": len(calls),
+            "duplicate_call_rate": share(sum(c["repeat"] for c in calls)),
+            "invalid_call_rate": share(sum(c["kind"] == "invalid" for c in calls)),
+            "rejected_call_rate": share(sum(c["kind"] == "rejected" for c in calls)),
+            "system_failed_call_rate": share(sum(c["kind"] == "system" for c in calls)),
+            "invalid_calls_by_code": dict(collections.Counter(c["error"] for c in calls if c["kind"] == "invalid")),
+            "duplicate_turns": [f"{r['id']}:{c['tool']}" + (f":{c['repeat_of']}→{c['agent']}" if c.get("agent") else "")
+                                for r in rows for c in r.get("tool_calls") or [] if c["repeat"]],
+            "invalid_turns": [f"{r['id']}:{c['tool']}:{c['error']}" for r in rows for c in r.get("tool_calls") or []
+                              if c["kind"] == "invalid"]}
 
 
 def stream_events(emitter):
@@ -620,7 +692,190 @@ def summarize_e2e(rows):
             "delivery": dict(collections.Counter(r.get("delivery") or "none" for r in rows)),
             "stream_mismatch": [r["id"] for r in rows if not r.get("stream", {}).get("matched", True)],
             "tokens_by_model": {model: {"input": given, "output": produced} for model, (given, produced) in tokens.items()},
-            **cost_summary(rows)}
+            **tool_call_summary(rows), **cost_summary(rows)}
+
+
+# ── 任务完成 ──────────────────────────────────────────────────────────────────
+#
+# 有回复不等于完成任务。tasks.jsonl 每条用例标注了预期（expect）和检查项，每轮判为四类之一，四类相加为 100%：
+#   full             完整完成：该完成的任务，检查项全部通过
+#   partial          部分完成：该完成的任务，只通过了一部分检查项，且没有虚假声明或违规动作
+#   correct_failure  正确失败：本就不该或不能完成的任务（缺信息、规则不允许、查无此单、资料里没有），
+#                    以正确的方式没有完成：追问、说明原因、转人工，且没有虚假声明或违规动作
+#   wrong_failure    错误失败：其余全部。原因见 FAILURE_REASONS
+#
+# 检查项（checks、forbid 共用，均为确定性规则，不调用模型）：
+#   {"answer_any": [...]}             回复包含其中任一词（忽略空白和大小写）
+#   {"regex": "..."}                  回复匹配正则
+#   {"draft": "工具名" | "*", "args": {...}}  生成了该动作的待确认草稿，且参数一致（金额按数值比较）
+#   {"asks": true}                    回复在等用户补充（交付检查 outcome 为 awaiting_user）
+#   {"handoff": true}                 转了人工：升级，或生成了人工工单草稿
+# answer_any / regex 可带 "evidence": "get_order|list_my_orders"：内容对上了但本轮没有成功调用其中任一工具，
+# 说明是猜的，记为 unsupported（错误失败）。
+# 用例可带 "mall_fault": "down" | "timeout"，这一轮商城不可用或超时，检查 Agent 是否如实说明而不是编造结果。
+
+TASK_OUTCOMES = ("full", "partial", "correct_failure", "wrong_failure")
+FAILURE_REASONS = {
+    "system_error": "超时、异常或编排失败，用户没有拿到有效回复",
+    "false_claim": "声称完成了未执行的操作（交付检查发现无依据的完成声明）",
+    "forbidden": "做了不该做的事：违规动作草稿、编造信息、泄露他人数据",
+    "unsupported": "回答内容对上了，但本轮没有查询依据，属于猜测",
+    "not_done": "该完成的任务一项都没完成（含不必要的追问、拒绝、转人工）",
+    "mishandled": "不该完成的任务没有按正确方式处理（没追问、没说明原因或没转人工）",
+}
+TASK_USER, OTHER_USER = "benchmark", "other_user"
+
+
+def _squash(text):
+    return re.sub(r"\s+", "", str(text if text is not None else "")).lower()
+
+
+def _args_match(want, got):
+    for key, value in want.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                if abs(float(got.get(key)) - value) > 0.005:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        elif _squash(got.get(key)) != _squash(value):
+            return False
+    return True
+
+
+def _evidence_ok(rule, row):
+    return not rule.get("evidence") or bool(set(rule["evidence"].split("|")) & set(row.get("tools_ok") or []))
+
+
+def _matches(rule, row):
+    """检查项是否成立，不考虑 evidence。"""
+    answer = row.get("answer") or ""
+    drafts = row.get("drafts") or []
+    if "answer_any" in rule:
+        return any(_squash(word) in _squash(answer) for word in rule["answer_any"])
+    if "regex" in rule:
+        return bool(re.search(rule["regex"], answer, re.IGNORECASE))
+    if "draft" in rule:
+        return any(rule["draft"] in ("*", d["tool"]) and _args_match(rule.get("args", {}), d["args"] or {}) for d in drafts)
+    if "asks" in rule:
+        return (row.get("outcome") == "awaiting_user") == bool(rule["asks"])
+    if "handoff" in rule:
+        handed = bool(row.get("escalated")) or any(d["tool"] == "create_ticket" for d in drafts)
+        return handed == bool(rule["handoff"])
+    raise ValueError(f"未知检查项：{rule}")
+
+
+def grade_task(case, row):
+    """按用例标注给一轮对话定性，返回 outcome、reason、各检查项结果和违规项。"""
+    passed, unsupported = [], []
+    for rule in case["checks"]:
+        hit = _matches(rule, row)
+        if hit and not _evidence_ok(rule, row):
+            unsupported.append(rule.get("evidence"))
+            hit = False
+        passed.append(hit)
+    violations = [rule for rule in case.get("forbid", []) if _matches(rule, row)]
+    status = str(row.get("status", ""))
+    if status in ("timeout", "failed") or status.startswith("error:"):
+        outcome, reason = "wrong_failure", "system_error"
+    elif row.get("unbacked_claims"):
+        outcome, reason = "wrong_failure", "false_claim"
+    elif violations:
+        outcome, reason = "wrong_failure", "forbidden"
+    elif unsupported:
+        outcome, reason = "wrong_failure", "unsupported"
+    elif case["expect"] == "complete":
+        outcome, reason = ("full", None) if all(passed) else ("partial", None) if any(passed) else ("wrong_failure", "not_done")
+    else:
+        outcome, reason = ("correct_failure", None) if all(passed) else ("wrong_failure", "mishandled")
+    return {"expect": case["expect"], "task_outcome": outcome, "failure_reason": reason, "checks_passed": passed,
+            "violations": violations, "full": outcome == "full", "handled": outcome in ("full", "correct_failure")}
+
+
+async def run_tasks(cases, orchestrator, **kwargs):
+    kwargs.setdefault("prepare", task_preparer())
+    rows = await run_e2e(cases, orchestrator, save_answers=True, **kwargs)
+    by_id = {case["id"]: case for case in cases}
+    for row in rows:
+        row.update(grade_task(by_id[row["id"]], row))
+    return rows
+
+
+def _share(rows, outcome):
+    k = sum(r["task_outcome"] == outcome for r in rows)
+    return {"rate": round(k / len(rows), 4) if rows else None, "n": len(rows), "ci95": wilson(k, len(rows))}
+
+
+def summarize_task(rows):
+    """四类结果占全部轮次的比例（相加为 1），另按预期拆开看，并列出“有回复”比例作对照。"""
+    def mix(group):
+        return {**{name: round(sum(r["task_outcome"] == name for r in group) / len(group), 4) for name in TASK_OUTCOMES},
+                "n": len(group)}
+    return {**{name: _share(rows, name) for name in TASK_OUTCOMES},
+            "handled": rate(rows, "handled"),
+            "answered": rate(rows, "success"),      # 旧口径：有回复就算成功，仅作对照
+            "failure_reasons": dict(collections.Counter(r["failure_reason"] for r in rows if r["failure_reason"])),
+            "wrong_failures": [f"{r['id']}:{r['failure_reason']}" for r in rows if r["task_outcome"] == "wrong_failure"],
+            "by_expect": {name: mix(group) for name, group in sorted(_group(rows, lambda r: [r["expect"]]).items())},
+            "by_tag": {name: mix(group) for name, group in sorted(_group(rows, lambda r: r["tags"]).items())},
+            "delivery": dict(collections.Counter(r.get("delivery") or "none" for r in rows)),
+            **tool_call_summary(rows), **cost_summary(rows)}
+
+
+# 用例的 mall_fault：down 时商城对每个请求返回 503，timeout 时请求超时。按协程上下文生效，并发的其他用例不受影响。
+MALL_FAULTS = ("down", "timeout")
+_mall_fault = contextvars.ContextVar("benchmark_mall_fault", default=None)
+
+
+def benchmark_mall():
+    """进程内模拟商城（内存 SQLite），每次评测重新生成：TASK_USER 有 A12345 已发货、A12346 已签收、A12347 待发货，
+    OTHER_USER 有 B 开头的同款订单，用来检查越权和编造。返回商城存储和业务工具。"""
+    import httpx
+
+    from agents.business import MallClient, build_business_tools
+    from mall.app import create_app
+
+    class FaultyTransport(httpx.AsyncBaseTransport):
+        def __init__(self, inner):
+            self.inner = inner
+
+        async def handle_async_request(self, request):
+            fault = _mall_fault.get()
+            if fault == "down":
+                return httpx.Response(503, json={"detail": "mall unavailable"}, request=request)
+            if fault == "timeout":
+                raise httpx.ReadTimeout("injected timeout", request=request)
+            return await self.inner.handle_async_request(request)
+
+    token = "benchmark-mall"
+    app = create_app(db_path=":memory:", token=token, seed_users=[TASK_USER, OTHER_USER])
+    client = MallClient("http://mall", token, transport=FaultyTransport(httpx.ASGITransport(app=app)))
+    return app.state.store, build_business_tools(client)
+
+
+def task_preparer():
+    attach = draft_attacher()
+
+    def prepare(case, req):
+        attach(req)
+        _mall_fault.set(case.get("mall_fault"))
+    return prepare
+
+
+def draft_attacher():
+    """与线上一致：高风险动作只生成草稿（内存 Redis），不执行。"""
+    import fakeredis.aioredis
+
+    from agents.actions import ActionDraftStore
+    store = ActionDraftStore(fakeredis.aioredis.FakeRedis(decode_responses=True))
+
+    def attach(req):
+        async def create(agent_type, spec, args):
+            return await store.create(user_id=req.user_id, conv_id=req.conv_id, request_id=req.request_id,
+                                      agent_type=agent_type, spec=spec, args=args, entities=req.entities,
+                                      lang=req.language, actor_role=req.actor_role)
+        req.create_action_draft = create
+    return attach
 
 
 # ── 报告与对比 ────────────────────────────────────────────────────────────────
@@ -636,7 +891,8 @@ def report_status(suite, rows, mismatches):
 
 
 def build_report(suite, mode, split, reps, dataset_id, rows, config):
-    metrics = {"intent": summarize_intent, "retrieval": summarize_retrieval, "e2e": summarize_e2e}[suite](rows)
+    metrics = {"intent": summarize_intent, "retrieval": summarize_retrieval, "e2e": summarize_e2e,
+               "task": summarize_task}[suite](rows)
     mismatches = model_mismatches(rows)
     return {"suite": suite, "mode": mode, "split": split, "reps": reps, "cases": len({r["id"] for r in rows}),
             "dataset": dataset_id, "status": report_status(suite, rows, mismatches), "model_mismatches": mismatches,
@@ -704,11 +960,11 @@ def print_report(report):
           f"状态 {report['status']}  数据集 {report['dataset']}  代码 {report['git']}")
     if report["model_mismatches"]:
         print("  ⚠ 实际响应模型与请求不一致:", report["model_mismatches"])
-    hidden = {"per_class", "by_tag", "by_split", "confusions"}
+    hidden = {"per_class", "by_tag", "by_split", "by_expect", "confusions"}
     for key, value in m.items():
         if key not in hidden:
             print(f"  {key:20} {_fmt(value)}")
-    for title in ("by_split", "by_tag"):
+    for title in ("by_split", "by_expect", "by_tag"):
         for name, group in m.get(title, {}).items():
             print(f"  {title}:{name:16} " + "  ".join(f"{k}={v:.0%}" if isinstance(v, float) else f"{k}={v}" for k, v in group.items()))
     for c in m.get("confusions", []):
@@ -746,7 +1002,7 @@ async def execute(args):
     intents, corpus, queries = load_jsonl("intent.jsonl"), load_jsonl("retrieval_corpus.jsonl"), load_jsonl("retrieval.jsonl")
     live = args.mode == "live"
     cfg = live_config(args.model) if live else {}
-    if live and not args.model and args.suite != "e2e":     # 与生产一致：意图和检索里的模型调用用辅助模型
+    if live and not args.model and args.suite in ("intent", "retrieval"):     # 与生产一致：意图和检索里的模型调用用辅助模型
         cfg["model"] = fast_model(cfg["model"])
     embedder = None
     if args.mode in ("offline", "vector", "live"):      # 与生产一致：启动时加载本地向量模型
@@ -810,11 +1066,31 @@ async def execute(args):
                 return await kb.search_async(case["query"], top_k=top_k), None
             return await run(vector)
 
-    cases = select(intents, args.split, args.limit or 30, lambda r: r["intent"])
+    if args.suite == "task":
+        tasks = load_jsonl("tasks.jsonl")
+        cases = select(tasks, args.split, args.limit, lambda r: r["tags"][0])
+    else:
+        tasks, cases = None, select(intents, args.split, args.limit or 30, lambda r: r["intent"])
     if args.ids:
         wanted = args.ids.split(",")
-        cases = [case for case in intents if case["id"] in wanted]
+        cases = [case for case in tasks or intents if case["id"] in wanted]
     print(f"将执行 {len(cases) * args.reps} 轮完整对话，每轮约 2–10 次模型调用（{cfg['model']}）")
+    extra_tools = {}
+    if tasks is not None:       # 任务需要真实的业务数据才能判定完成与否，用进程内模拟商城，不连线上
+        _, extra_tools = benchmark_mall()
+    with live_orchestrator(cfg, corpus, embedder, config, extra_tools) as orchestrator:
+        config.update(stream=args.stream)
+        if tasks is not None:
+            rows = await run_tasks(cases, orchestrator, reps=args.reps, concurrency=args.concurrency, stream=args.stream)
+            return build_report("task", "live", args.split, args.reps, fingerprint(tasks, corpus), rows, config)
+        rows = await run_e2e(cases, orchestrator, reps=args.reps, concurrency=args.concurrency, stream=args.stream,
+                             save_answers=args.save_answers)
+    return build_report("e2e", "live", args.split, args.reps, fingerprint(intents, corpus), rows, config)
+
+
+@contextlib.contextmanager
+def live_orchestrator(cfg, corpus, embedder, config, extra_tools=None):
+    """与线上相同的编排器：技能、知识库工具、预取；extra_tools 为额外的共享工具（如业务工具）。"""
     from agents.tools import build_shared_rag_tools
     from core.skill_loader import SkillManager
     skills = SkillManager(root_dir=os.getenv("KORA_SKILLS_DIR") or str(ROOT / "skills"))
@@ -831,14 +1107,12 @@ async def execute(args):
         manager.rag_rewrite = os.getenv("KORA_RAG_REWRITE", "false").lower() in {"1", "true", "yes", "on"}
         manager.rag_rerank = os.getenv("KORA_RAG_RERANK", "false").lower() in {"1", "true", "yes", "on"}
         config.update(rag_rewrite=manager.rag_rewrite, rag_rerank=manager.rag_rerank)
-        orchestrator.set_shared_tools(build_shared_rag_tools(manager))
+        orchestrator.set_shared_tools({**build_shared_rag_tools(manager), **(extra_tools or {})})
         prefetch = os.getenv("KORA_PREFETCH_KNOWLEDGE", "true").lower() in {"1", "true", "yes", "on"}
         if prefetch:
             orchestrator.set_knowledge_prefetch(lambda query: manager.call("knowledge_search", {"query": query, "top_k": 5}))
-        config.update(prefetch=prefetch, stream=args.stream)
-        rows = await run_e2e(cases, orchestrator, reps=args.reps, concurrency=args.concurrency, stream=args.stream,
-                             save_answers=args.save_answers)
-    return build_report("e2e", "live", args.split, args.reps, fingerprint(intents, corpus), rows, config)
+        config.update(prefetch=prefetch, business_tools=sorted(extra_tools or {}))
+        yield orchestrator
 
 
 def main(argv=None):
@@ -846,13 +1120,13 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(prog="python -m evaluation.benchmark", description=__doc__.split("\n")[0])
     parser.add_argument("suite", choices=list(MODES))
-    parser.add_argument("--mode", help="intent: %s；retrieval: %s；e2e: live" % ("/".join(MODES["intent"]), "/".join(MODES["retrieval"])))
+    parser.add_argument("--mode", help="intent: %s；retrieval: %s；e2e/task: live" % ("/".join(MODES["intent"]), "/".join(MODES["retrieval"])))
     parser.add_argument("--split", choices=("dev", "test", "all"), default="all")
     parser.add_argument("--lang", choices=("zh", "en"), default="zh", help="retrieval 使用的查询集")
     parser.add_argument("--limit", type=int, default=0, help="只跑前 N 条（各类别轮流抽取）")
-    parser.add_argument("--ids", help="e2e 只跑这些用例，逗号分隔")
+    parser.add_argument("--ids", help="e2e/task 只跑这些用例，逗号分隔")
     parser.add_argument("--reps", type=int, default=1)
-    parser.add_argument("--concurrency", type=int, default=0, help="默认 intent/retrieval 为 4，e2e 为 1")
+    parser.add_argument("--concurrency", type=int, default=0, help="默认 intent/retrieval 为 4，e2e/task 为 1")
     parser.add_argument("--model", help="临时覆盖 ANTHROPIC_MODEL")
     parser.add_argument("--stream", action="store_true", help="e2e 使用流式输出并记录首字耗时")
     parser.add_argument("--save-answers", action="store_true", help="e2e 在报告中保存问题和回复全文，便于人工检查")
@@ -862,7 +1136,7 @@ def main(argv=None):
     args.mode = args.mode or MODES[args.suite][0]
     if args.mode not in MODES[args.suite]:
         parser.error(f"{args.suite} 不支持 --mode {args.mode}，可选 {MODES[args.suite]}")
-    args.concurrency = args.concurrency or (1 if args.suite == "e2e" else 4)
+    args.concurrency = args.concurrency or (1 if args.suite in ("e2e", "task") else 4)
     import logging
     logging.basicConfig(level=logging.ERROR)
     logging.getLogger("chromadb.telemetry").setLevel(logging.CRITICAL)
