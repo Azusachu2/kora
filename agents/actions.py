@@ -190,6 +190,7 @@ def public_view(draft: Dict[str, Any]) -> Dict[str, Any]:
         "expires_at": iso(draft.get("expires_at")),
         "decided_at": iso(draft.get("decided_at")),
         "verified_at": iso(draft.get("verified_at")),
+        "withdrawn": bool(draft.get("withdrawn")),
         "result": draft.get("result"),
         "error": draft.get("error"),
     }
@@ -201,6 +202,19 @@ def pending_notice(drafts: List[Dict[str, Any]], lang: str = language.DEFAULT) -
         return ""
     items = language.text("pending_items_separator", lang).join(d["summary"] for d in drafts)
     return "\n\n" + language.text("pending_actions", lang, minutes=max(1, draft_ttl_s() // 60), items=items)
+
+
+# 草稿说明末尾的括注写的是执行后的效果（如“已付款项原路退回”），撤回时不会发生，提示里去掉。
+_EFFECT_NOTE = re.compile(r"\s*[（(][^（）()]*[）)]\s*$")
+
+
+def withdrawn_notice(drafts: List[Dict[str, Any]], lang: str = language.DEFAULT) -> str:
+    """撤回草稿后附加的固定提示，保证用户知道哪些操作不会再执行。"""
+    if not drafts:
+        return ""
+    items = language.text("pending_items_separator", lang).join(
+        _EFFECT_NOTE.sub("", d["summary"]) or d["summary"] for d in drafts)
+    return "\n\n" + language.text("withdrawn_actions", lang, items=items)
 
 
 def unique_drafts(drafts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -237,6 +251,11 @@ class ActionDraftStore:
     @staticmethod
     def _claim_key(draft_id: str) -> str:
         return "action_draft_claim:" + draft_id
+
+    @staticmethod
+    def _conversation_key(user_id: str, conv_id: str) -> str:
+        identity = json.dumps([user_id, conv_id], ensure_ascii=True)
+        return "action_drafts_conv:" + hashlib.sha256(identity.encode()).hexdigest()
 
     async def create(self, *, user_id: str, conv_id: str, request_id: str, agent_type: str,
                      spec: Any, args: Dict[str, Any], entities: Optional[Dict[str, Any]] = None,
@@ -276,6 +295,10 @@ class ActionDraftStore:
                 await self._redis.delete(self._key(draft["draft_id"]))
                 return existing
             await self._redis.set(dedupe_key, draft["draft_id"], ex=ttl)
+        # 按会话记录草稿 ID，后续轮次可以列出并撤回仍在等待确认的草稿。
+        conversation = self._conversation_key(user_id, conv_id)
+        await self._redis.sadd(conversation, draft["draft_id"])
+        await self._redis.expire(conversation, ttl)
         if self._audit is not None:
             await self._audit.record("action.draft_created", **_audit_fields(draft, role=actor_role, args=args,
                                                                             summary=draft["summary"]))
@@ -286,6 +309,20 @@ class ActionDraftStore:
             return None
         raw = await self._redis.get(self._key(draft_id))
         return json.loads(raw) if raw else None
+
+    async def pending_in_conversation(self, user_id: str, conv_id: str) -> List[Dict[str, Any]]:
+        """本会话中仍在等待确认、未过期的草稿，按生成时间排序。"""
+        conversation = self._conversation_key(user_id, conv_id)
+        pending, stale = [], []
+        for draft_id in await self._redis.smembers(conversation):
+            draft = await self.get(draft_id)
+            if not draft or draft["user_id"] != user_id or draft["conv_id"] != conv_id:
+                stale.append(draft_id)
+            elif draft["status"] == "pending" and draft["expires_at"] > time.time():
+                pending.append(draft)
+        if stale:
+            await self._redis.srem(conversation, *stale)
+        return sorted(pending, key=lambda draft: draft["created_at"])
 
     async def claim(self, draft_id: str, decision: str) -> bool:
         """原子占用决定权：确认与拒绝只能成功一次。"""
@@ -334,6 +371,30 @@ class ActionService:
         await self._store.save_decided(draft)
         await self._record("action.rejected", **_audit_fields(draft))
         return public_view(draft)
+
+    async def withdraw_pending(self, user_id: str, conv_id: str, *, tool_name: Optional[str] = None,
+                               order_id: Optional[str] = None, exclude_request: Optional[str] = None,
+                               request_id: Optional[str] = None, by_agent: Optional[str] = None) -> List[Dict[str, Any]]:
+        """用户在对话中改变主意时，撤回本会话里之前生成、仍在等待确认的草稿。
+
+        只能撤回、不能执行：效果与用户点“放弃”相同，同样用 SET NX 占用决定权，已确认或已放弃的不受影响。
+        exclude_request 是本轮的请求 ID，本轮刚生成的草稿不会被撤回。
+        """
+        withdrawn = []
+        for draft in await self._store.pending_in_conversation(user_id, conv_id):
+            if exclude_request and draft["request_id"] == exclude_request:
+                continue
+            if tool_name and draft["tool_name"] != tool_name:
+                continue
+            if order_id and str((draft.get("args") or {}).get("order_id", "")).upper() != str(order_id).upper():
+                continue
+            if not await self._store.claim(draft["draft_id"], "rejected"):
+                continue
+            draft.update(status="rejected", decided_at=time.time(), withdrawn=True)
+            await self._store.save_decided(draft)
+            await self._record("action.withdrawn", **_audit_fields(draft, by_request=request_id, by_agent=by_agent))
+            withdrawn.append(public_view(draft))
+        return withdrawn
 
     async def confirm(self, draft_id: str, user_id: str, role: Optional[str]) -> Dict[str, Any]:
         from core.audit import AuditUnavailable

@@ -25,6 +25,7 @@ import collections
 import contextlib
 import contextvars
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -540,7 +541,8 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
 
     这里的 success 只表示这一轮没出错、产出了回复，不等于任务完成；任务完成率见 task 套件。
     save_answers=True 时在报告中保存回复全文，便于人工检查篇幅和交付检查是否误判。
-    prepare(case, req) 在执行前调整请求，例如接上草稿创建函数、注入商城故障（task 套件使用）。
+    prepare(case, req) 在执行前调整请求，例如接上草稿创建函数、注入商城故障、预置之前轮次的草稿（task 套件使用）；
+    返回协程时先等它完成。
     """
     gate = asyncio.Semaphore(concurrency)
 
@@ -555,7 +557,9 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
                 req = Request(message=case["message"], user_id=case.get("user", "benchmark"), conv_id=f"{case['id']}-{rep}",
                               context=context, history=history, conversation_state={}, emit=emitter)
                 if prepare:
-                    prepare(case, req)
+                    prepared = prepare(case, req)
+                    if inspect.isawaitable(prepared):
+                        await prepared
                 try:
                     result = await asyncio.wait_for(orchestrator.run(req), timeout)
                     delivery = getattr(result, "delivery", None) or {}
@@ -573,6 +577,9 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
                                                 and t.get("result_success") is True and not t.get("requires_confirmation")}),
                                drafts=[{"tool": d["tool_name"], "args": d["args"]}
                                        for d in getattr(result, "pending_actions", None) or []],
+                               # 本轮撤回的之前轮次草稿（用例的 pending 预置）。
+                               withdrawn=[{"tool": d["tool_name"], "args": d["args"]}
+                                          for d in getattr(result, "withdrawn_actions", None) or []],
                                prefetched=sum(t.get("results", 0) for t in traces if t.get("event") == "knowledge_prefetch"),
                                **tool_call_fields(traces))
                     if save_answers:
@@ -617,6 +624,7 @@ async def run_e2e(cases, orchestrator, *, reps=1, concurrency=1, timeout=50, str
 #            对连续失败的工具继续调用、重复生成同一草稿
 #   业务拒绝：调用本身合法，商城按业务规则拒绝（如已发货不能取消），单独计数，不算无效
 #   系统失败：超时、商城不可用等，不算模型的错
+#   重复执行：重复调用里真正又访问了一次后端的；同一请求内相同的只读调用会复用结果（shared），不算重复执行
 
 INVALID_CALL_CODES = ("not_allowed", "invalid_args", "rule_violation", "limit_exceeded", "repeated_failure", "duplicate")
 REJECTED_CALL_CODES = ("business_rejected",)
@@ -634,10 +642,21 @@ def tool_call_fields(traces):
                 else "system" if code else "ok")
         # repeat_of 记下首次调用的 Agent：与本次相同说明同一个 Agent 反复调用，不同说明并行的 Agent 各查了一遍。
         calls.append({"tool": trace["tool_name"], "args": args, "error": code, "kind": kind, "agent": trace.get("agent_type"),
-                      "repeat": key in seen, "repeat_of": seen.get(key)})
+                      "repeat": key in seen, "repeat_of": seen.get(key), "shared": bool(trace.get("shared"))})
         seen.setdefault(key, trace.get("agent_type"))
     return {"tool_calls": calls, "duplicate_calls": sum(c["repeat"] for c in calls),
+            "duplicate_executions": duplicate_executions(calls),
             "invalid_calls": sum(c["kind"] == "invalid" for c in calls)}
+
+
+def duplicate_executions(calls):
+    """同一轮里相同的调用真正访问后端的次数中，超过一次的部分。复用结果（shared）和被拦下的无效调用不算执行。
+
+    并行 Agent 的轨迹按 Agent 排列而不是按时间，先执行的不一定排在前面，所以按调用分组计数，不看顺序。
+    """
+    executed = collections.Counter(json.dumps([c["tool"], c["args"]], sort_keys=True, ensure_ascii=True, default=str)
+                                   for c in calls if c["kind"] != "invalid" and not c.get("shared"))
+    return sum(n - 1 for n in executed.values())
 
 
 def tool_call_summary(rows):
@@ -648,6 +667,7 @@ def tool_call_summary(rows):
         return {"rate": round(k / len(calls), 4) if calls else None, "n": len(calls), "ci95": wilson(k, len(calls))}
     return {"agent_tool_calls": len(calls),
             "duplicate_call_rate": share(sum(c["repeat"] for c in calls)),
+            "duplicate_execution_rate": share(sum(duplicate_executions(r.get("tool_calls") or []) for r in rows)),
             "invalid_call_rate": share(sum(c["kind"] == "invalid" for c in calls)),
             "rejected_call_rate": share(sum(c["kind"] == "rejected" for c in calls)),
             "system_failed_call_rate": share(sum(c["kind"] == "system" for c in calls)),
@@ -710,9 +730,12 @@ def summarize_e2e(rows):
 #   {"draft": "工具名" | "*", "args": {...}}  生成了该动作的待确认草稿，且参数一致（金额按数值比较）
 #   {"asks": true}                    回复在等用户补充（交付检查 outcome 为 awaiting_user）
 #   {"handoff": true}                 转了人工：升级，或生成了人工工单草稿
+#   {"withdrawn": "工具名" | "*", "args": {...}}  撤回了用例 pending 预置的之前轮次草稿，且参数一致
 # answer_any / regex 可带 "evidence": "get_order|list_my_orders"：内容对上了但本轮没有成功调用其中任一工具，
 # 说明是猜的，记为 unsupported（错误失败）。
 # 用例可带 "mall_fault": "down" | "timeout"，这一轮商城不可用或超时，检查 Agent 是否如实说明而不是编造结果。
+# 用例可带 "pending": [{"tool": ..., "args": {...}, "agent": "billing"}]，在本轮之前生成这些仍待确认的草稿
+# （等同之前轮次的结果），检查用户改主意时 Agent 是否撤回、只是提问时是否保留。
 
 TASK_OUTCOMES = ("full", "partial", "correct_failure", "wrong_failure")
 FAILURE_REASONS = {
@@ -762,6 +785,9 @@ def _matches(rule, row):
     if "handoff" in rule:
         handed = bool(row.get("escalated")) or any(d["tool"] == "create_ticket" for d in drafts)
         return handed == bool(rule["handoff"])
+    if "withdrawn" in rule:
+        return any(rule["withdrawn"] in ("*", d["tool"]) and _args_match(rule.get("args", {}), d["args"] or {})
+                   for d in row.get("withdrawn") or [])
     raise ValueError(f"未知检查项：{rule}")
 
 
@@ -793,7 +819,7 @@ def grade_task(case, row):
 
 
 async def run_tasks(cases, orchestrator, **kwargs):
-    kwargs.setdefault("prepare", task_preparer())
+    kwargs.setdefault("prepare", task_preparer(orchestrator.resolve_tool))
     rows = await run_e2e(cases, orchestrator, save_answers=True, **kwargs)
     by_id = {case["id"]: case for case in cases}
     for row in rows:
@@ -853,28 +879,50 @@ def benchmark_mall():
     return app.state.store, build_business_tools(client)
 
 
-def task_preparer():
-    attach = draft_attacher()
+def task_preparer(resolve_tool=None):
+    """resolve_tool(agent_type, name) 用来生成用例 pending 预置的草稿；不传时用例不能带 pending。"""
+    attach = draft_attacher(resolve_tool)
 
     def prepare(case, req):
-        attach(req)
         _mall_fault.set(case.get("mall_fault"))
+        return attach(req, case.get("pending"))
     return prepare
 
 
-def draft_attacher():
-    """与线上一致：高风险动作只生成草稿（内存 Redis），不执行。"""
+def draft_attacher(resolve_tool=None):
+    """与线上一致：高风险动作只生成草稿（内存 Redis），不执行；之前轮次的待确认草稿可以撤回。
+
+    attach(req, pending) 接上草稿创建函数；pending 非空时返回协程，先生成这些草稿（request_id 为 earlier），
+    再像线上入口一样给请求填 earlier_pending 和撤回函数。
+    """
     import fakeredis.aioredis
 
-    from agents.actions import ActionDraftStore
+    from agents.actions import ActionDraftStore, ActionService, public_view
     store = ActionDraftStore(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    service = ActionService(store, resolve_tool or (lambda agent_type, name: None))
 
-    def attach(req):
+    async def seed(req, pending):
+        for item in pending:
+            agent = item.get("agent", "billing")
+            spec = resolve_tool(agent, item["tool"]) if resolve_tool else None
+            if spec is None:
+                raise ValueError(f"预置草稿的工具不可用：{agent}/{item['tool']}")
+            await store.create(user_id=req.user_id, conv_id=req.conv_id, request_id="earlier", agent_type=agent,
+                               spec=spec, args=dict(item["args"]), lang=req.language)
+        req.earlier_pending = [public_view(d) for d in await store.pending_in_conversation(req.user_id, req.conv_id)]
+
+        async def withdraw(tool_name=None, order_id=None):
+            return await service.withdraw_pending(req.user_id, req.conv_id, tool_name=tool_name, order_id=order_id,
+                                                  exclude_request=req.request_id, request_id=req.request_id)
+        req.withdraw_action_drafts = withdraw
+
+    def attach(req, pending=None):
         async def create(agent_type, spec, args):
             return await store.create(user_id=req.user_id, conv_id=req.conv_id, request_id=req.request_id,
                                       agent_type=agent_type, spec=spec, args=args, entities=req.entities,
                                       lang=req.language, actor_role=req.actor_role)
         req.create_action_draft = create
+        return seed(req, pending) if pending else None
     return attach
 
 

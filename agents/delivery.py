@@ -14,7 +14,7 @@ from core import language
 
 # 长词在前，避免“退款”被“退”截断。
 _ACTION_ZH = ("退款|退回|退还|退|提交|处理|办理|取消|修改|更改|改|删除|删|开通|关闭|发送|创建|登记|安排|补发|赔付|补偿|"
-              "转接|接通|升级")
+              "转接|接通|升级|撤回|撤销")
 _LOOKUP_ZH = "查到|查询到|查询了|查询过|查了|查过|核实了|核实过|核实|核查了|核查过|核查"
 _OBJ = r"(?:把[^，。；！？\n]{0,12}?)?"
 _YOU = r"(?:为您|帮您|给您|替您|为你|帮你|给你|替你)"
@@ -32,7 +32,7 @@ _ZH_CLAIMS = [
     re.compile(r"(?:我|我们)(?:这边)?(?:刚刚?)?(?:帮您|帮你|为您|给您)?(?P<verb>查了|查过|查询了|查询过|核实了|核实过|核查了|核查过)"),
 ]
 _EN_ACTION = ("refunded|submitted|processed|cancell?ed|deleted|updated|changed|sent|created|issued|arranged|"
-              "transferred|connected|escalated|filed|opened")
+              "transferred|connected|escalated|filed|opened|withdrawn|withdrew")
 _EN_LOOKUP = "looked up|checked|verified|found"
 _EN_CLAIMS = [
     # I've refunded / we have checked
@@ -46,6 +46,9 @@ _EN_CLAIMS = [
                re.IGNORECASE),
 ]
 _LOOKUP_VERBS = set(_LOOKUP_ZH.split("|")) | {"looked up", "checked", "verified", "found"}
+# 撤回待确认草稿也是本轮真实完成的动作，但只能证明“撤回/取消申请”，不能证明别的操作。
+_WITHDRAW_VERBS = {"撤回", "撤销", "withdrawn", "withdrew"}
+_CANCEL_VERBS = {"取消", "cancelled", "canceled"}
 # 条件句里的“已提交”“has been processed”说的是条件，不是声明。
 _CONDITIONAL = re.compile(r"如果|假如|要是|若是|一旦|等到|\b(?:if|once|after|when|until|before|unless)\b", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"[。！？!?.;；\n]")
@@ -72,16 +75,27 @@ def _claims(text: str) -> List[Tuple[str, str]]:
 
 
 def check_delivery(content: str, *, tool_traces: List[Dict[str, Any]], knowledge: Optional[List[Any]],
-                   drafts: List[Dict[str, Any]], status: str, lang: str) -> Tuple[str, Dict[str, Any]]:
-    """返回（可能追加了更正的回复, 交付检查报告）。"""
+                   drafts: List[Dict[str, Any]], status: str, lang: str,
+                   withdrawn: Optional[List[Dict[str, Any]]] = None) -> Tuple[str, Dict[str, Any]]:
+    """返回（可能追加了更正的回复, 交付检查报告）。withdrawn 是本轮撤回的之前轮次草稿。"""
     traces = tool_traces or []
     executed_action = any(trace.get("retry_safe") is False and not trace.get("requires_confirmation")
                           and trace.get("result_success") is True for trace in traces)
     looked_up = bool(knowledge) or any(trace.get("success") and trace.get("result_success") is not False
                                        and not trace.get("requires_confirmation") for trace in traces)
+    withdrew = bool(withdrawn)
+    # 撤回的是“取消订单”草稿时，“已为您取消”可能被理解成订单已取消，不算有依据。
+    cancel_withdrawn = withdrew and not any(draft.get("tool_name") == "cancel_order" for draft in withdrawn or [])
     unbacked = []
     for phrase, verb in _claims(content or ""):
-        backed = looked_up if verb in _LOOKUP_VERBS else executed_action
+        if verb in _LOOKUP_VERBS:
+            backed = looked_up
+        elif verb in _WITHDRAW_VERBS:
+            backed = executed_action or withdrew
+        elif verb in _CANCEL_VERBS:
+            backed = executed_action or cancel_withdrawn
+        else:
+            backed = executed_action
         if not backed and phrase not in unbacked:
             unbacked.append(phrase)
     facts = list(dict.fromkeys(match.group(0) for match in _FACT.finditer(content or "")))[:5]
@@ -102,7 +116,7 @@ def check_delivery(content: str, *, tool_traces: List[Dict[str, Any]], knowledge
         "status": "corrected" if unbacked else ("unverified" if unverified else "ok"),
         "outcome": outcome,
         "evidence": {"knowledge": len(knowledge or []), "tool_success": sum(1 for t in traces if t.get("result_success") is True),
-                     "executed_actions": executed_action},
+                     "executed_actions": executed_action, "withdrawn": len(withdrawn or [])},
         "unbacked_claims": unbacked,
         "unverified_facts": unverified,
     }

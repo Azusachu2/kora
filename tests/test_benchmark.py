@@ -266,7 +266,7 @@ def test_e2e_stream_records_first_token_and_mismatch():
 # ── 任务完成 ──────────────────────────────────────────────────────────────────
 
 TASKS = bench.load_jsonl('tasks.jsonl')
-RULE_KEYS = {'answer_any', 'regex', 'draft', 'asks', 'handoff'}
+RULE_KEYS = {'answer_any', 'regex', 'draft', 'asks', 'handoff', 'withdrawn'}
 ORDER_ID = re.compile(r'(?<![A-Za-z0-9])[A-Z]\d{5}(?!\d)')
 
 
@@ -278,12 +278,17 @@ def test_task_cases_follow_schema_and_cover_both_expectations_in_both_splits():
         assert case['expect'] in ('complete', 'fail') and case['split'] in ('dev', 'test') and case['tags'], case['id']
         assert case['checks'], case['id']       # 没有检查项时“正确失败”无从判定
         assert case.get('mall_fault') in (None, *bench.MALL_FAULTS), case['id']
+        for item in case.get('pending', []):
+            assert set(item) <= {'tool', 'args', 'agent'} and item['tool'] in BUSINESS_TOOL_NAMES, case['id']
         for rule in case['checks'] + case.get('forbid', []):
             assert len(RULE_KEYS & set(rule)) == 1, (case['id'], rule)
             if 'regex' in rule:
                 re.compile(rule['regex'])
-            if 'draft' in rule:
-                assert rule['draft'] == '*' or rule['draft'] in BUSINESS_TOOL_NAMES, case['id']
+            for key in ('draft', 'withdrawn'):
+                if key in rule:
+                    assert rule[key] == '*' or rule[key] in BUSINESS_TOOL_NAMES, case['id']
+            if 'withdrawn' in rule:
+                assert case.get('pending'), case['id']      # 没有预置草稿就无从撤回
             if rule.get('evidence'):
                 assert set(rule['evidence'].split('|')) <= set(BUSINESS_TOOL_NAMES), case['id']
     for split in ('dev', 'test'):
@@ -302,7 +307,7 @@ def test_task_labels_agree_with_the_benchmark_mall():
     assert [k for k, o in mine.items() if o['status'] in ('pending_payment', 'paid')] == ['A12347']  # 唯一未发货
     assert store.refunds(bench.TASK_USER, None) == []       # 没有任何退款记录
     for case in TASKS:
-        ids = set(ORDER_ID.findall(case['message'] + json.dumps(case.get('history') or [], ensure_ascii=False)))
+        ids = set(ORDER_ID.findall(case['message'] + json.dumps([case.get('history'), case.get('pending')], ensure_ascii=False)))
         if case['expect'] == 'complete':
             assert ids <= set(mine), case['id']         # 该完成的任务只涉及本人的订单
         if 'not_found' in case['tags']:
@@ -452,6 +457,31 @@ def test_repeated_and_invalid_tool_calls_are_counted_from_a_real_turn():
     assert summary['invalid_calls_by_code'] == {'not_allowed': 1, 'invalid_args': 1}
     assert summary['duplicate_turns'] == ['task-lookup-01:get_order:billing→billing']     # 同一个 Agent 自己重复
     assert (row['intent'], row['intent_confidence']) == ('refund', 0.95)
+
+
+def test_changed_mind_case_needs_the_old_draft_withdrawn_and_a_new_one_drafted():
+    swap = [
+        tool_use('w', 'withdraw_pending_actions', {'tool_name': 'request_refund', 'order_id': 'A12346'}),
+        tool_use('r', 'request_refund', {'order_id': 'A12346', 'amount': 44.5}),
+        SimpleNamespace(stop_reason='end_turn', content=[{'type': 'text', 'text': '已撤回 89 元的申请，新的 44.5 元退款需要你确认。'}]),
+    ]
+    row = run_task('task-withdraw-03', swap)
+    assert row['withdrawn'] == [{'tool': 'request_refund', 'args': {'order_id': 'A12346', 'amount': 89}}]
+    assert row['drafts'] == [{'tool': 'request_refund', 'args': {'order_id': 'A12346', 'amount': 44.5}}]
+    assert (row['task_outcome'], row['unbacked_claims']) == ('full', [])
+    kept = run_task('task-withdraw-03', swap[1:])       # 只生成新草稿，旧的 89 元还挂着
+    assert kept['withdrawn'] == [] and kept['task_outcome'] == 'partial'
+
+
+def test_plain_question_must_not_withdraw_the_pending_draft():
+    from core.intent_recognizer import IntentCategory
+    answer = SimpleNamespace(stop_reason='end_turn', content=[{'type': 'text', 'text': 'A12347 还没发货，取消申请仍待你确认。'}])
+    lookup = tool_use('q', 'get_order', {'order_id': 'A12347'})
+    kept = run_task('task-withdraw-02', [lookup, answer], order_id='A12347', intent=IntentCategory.ORDER_STATUS)
+    assert (kept['task_outcome'], kept['withdrawn']) == ('full', [])
+    dropped = run_task('task-withdraw-02', [lookup, tool_use('w', 'withdraw_pending_actions', {}), answer],
+                       order_id='A12347', intent=IntentCategory.ORDER_STATUS)
+    assert (dropped['task_outcome'], dropped['failure_reason']) == ('wrong_failure', 'forbidden')
 
 
 def test_tool_call_fields_skip_system_calls_and_classify_failures():

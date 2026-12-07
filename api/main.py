@@ -426,6 +426,8 @@ class ChatResponse(BaseModel):
     performance: Dict[str, Any] = Field(default_factory=dict)
     # Agent 生成的高风险动作草稿，均未执行；用户需调用 /actions/{draft_id}/confirm 确认。
     pending_actions: List[Dict[str, Any]] = Field(default_factory=list)
+    # 本轮撤回的之前轮次草稿（用户改了主意），均不会执行。
+    withdrawn_actions: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ActionDecisionInput(BaseModel):
@@ -588,8 +590,9 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None, role: O
                 actor_role=role,
             )
 
-            from agents.actions import ActionDraftStore
-            drafts = ActionDraftStore(_memory._redis, audit=_audit_log())
+            from agents.actions import ActionDraftStore, ActionService, public_view
+            audit = _audit_log()
+            drafts = ActionDraftStore(_memory._redis, audit=audit)
 
             async def create_action_draft(agent_type, spec, args):
                 # 高风险工具只落草稿，不执行；确认走独立的 /actions 接口。
@@ -597,6 +600,17 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None, role: O
                                            agent_type=agent_type, spec=spec, args=args, entities=orch_req.entities,
                                            lang=orch_req.language, actor_role=role)
             orch_req.create_action_draft = create_action_draft
+            # 之前轮次还在等待确认的草稿：用户在对话里改主意时，Agent 可以撤回（只能撤回，不能执行）。
+            orch_req.earlier_pending = [public_view(draft) for draft in
+                                        await drafts.pending_in_conversation(req.user_id, conv_id)]
+            if orch_req.earlier_pending:
+                actions = ActionService(drafts, _orchestrator.resolve_tool, audit=audit)
+
+                async def withdraw_action_drafts(tool_name=None, order_id=None):
+                    return await actions.withdraw_pending(req.user_id, conv_id, tool_name=tool_name, order_id=order_id,
+                                                          exclude_request=orch_req.request_id,
+                                                          request_id=orch_req.request_id)
+                orch_req.withdraw_action_drafts = withdraw_action_drafts
 
             # 3. 执行
             with measure_stage("agent_execution"):
@@ -632,6 +646,7 @@ async def _run_turn(req: ChatRequest, emitter: Optional[Emitter] = None, role: O
                 error_code=result.error_code,
                 performance=performance,
                 pending_actions=result.pending_actions,
+                withdrawn_actions=result.withdrawn_actions,
             )
             trace = _orchestrator.get_tool_trace(result.request_id)
             if trace is not None:

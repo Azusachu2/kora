@@ -432,6 +432,45 @@ def billing_tools() -> Dict[str, AgentToolSpec]:
     }
 
 
+async def withdraw_pending_actions(req: Request, args: Dict[str, Any]) -> Dict[str, Any]:
+    """撤回本会话之前生成、尚未确认的草稿；只取消，不执行任何业务操作。"""
+    if req.withdraw_action_drafts is None:
+        return {"success": False, "error_code": "unavailable", "error": "当前入口不能撤回草稿"}
+    withdrawn = await req.withdraw_action_drafts(args.get("tool_name"), args.get("order_id"))
+    req.withdrawn_drafts.extend(withdrawn)
+    return {
+        "success": True,
+        "withdrawn": [draft["summary"] for draft in withdrawn],
+        "message": ("这些操作已撤回，不会执行。" if withdrawn else "没有符合条件、仍在等待确认的操作。")
+                   + "不要再让用户确认已撤回的操作。",
+    }
+
+
+def withdraw_tools() -> Dict[str, AgentToolSpec]:
+    """本会话有待确认草稿时才给模型的工具。
+
+    它改变的只是草稿状态，而且只能往“不执行”的方向改，效果等同用户点“放弃”，
+    所以不走二次确认（retry_safe=True）；重复调用不会撤回第二次。
+    """
+    return {
+        "withdraw_pending_actions": make_tool(
+            "withdraw_pending_actions",
+            "撤回本会话中之前生成、用户尚未确认的操作草稿（退款、取消订单、工单等）。"
+            "用户改变主意时调用：不退了、不取消了、不用转人工了；要改金额或改订单时，先撤回旧草稿再生成新草稿。"
+            "只撤回，不执行任何操作。用户只是询问进度或政策时不要调用。",
+            {
+                "tool_name": {"type": "string", "maxLength": 64,
+                              "description": "只撤回这种操作，例如 request_refund、cancel_order；不填表示不限"},
+                "order_id": {"type": "string", "pattern": "^[A-Za-z0-9-]{3,40}$",
+                             "description": "只撤回这个订单的操作；不填表示不限"},
+            },
+            withdraw_pending_actions,
+            retry_safe=True,
+            returns={"withdrawn": "已撤回的操作说明，为空表示没有可撤回的"},
+        ),
+    }
+
+
 def escalation_tools() -> Dict[str, AgentToolSpec]:
     return {
         "create_handoff_summary": make_tool(

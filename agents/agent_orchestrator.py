@@ -37,6 +37,7 @@ from agents.actions import (
     public_view,
     requires_confirmation,
     unique_drafts,
+    withdrawn_notice,
 )
 from agents.business import BUSINESS_TOOL_NAMES
 from agents.tools import (
@@ -49,6 +50,7 @@ from agents.tools import (
     precheck_action,
     technical_tools,
     tool_definition,
+    withdraw_tools,
 )
 from core import language
 from core.access import asks_for_others_data
@@ -136,6 +138,14 @@ _BUSINESS_GUIDE = (
     "\n[商城业务系统]\n订单、物流、退款进度先用 get_order、list_my_orders、get_refund_status 查真实数据再回答，"
     "查不到就如实说明，不要编造。用户明确要求取消订单或退款时，先查订单，再调用 cancel_order 或 request_refund 生成草稿；"
     "只是咨询政策或进度时不要生成草稿。退款金额以订单的可退金额为准，不承诺到账时间。"
+)
+
+# 本会话有之前轮次的待确认草稿时追加：用户改主意要先撤回旧草稿，不能只在回复里说“不办了”。
+_WITHDRAW_GUIDE = (
+    "\n[待确认操作]\n角色输入里的 pending_actions 是之前生成、用户还没确认的操作。"
+    "用户表示不要了、改主意，或要改金额、换订单时，先调用 withdraw_pending_actions 撤回对应操作（可按 tool_name、order_id 限定），"
+    "需要新的操作再生成新草稿；用户只是询问进度、政策或别的事情时不要撤回。"
+    "撤回后简短告诉用户已撤回、不会执行，不要再请用户确认已撤回的操作。"
 )
 
 # 写给模型：按错误码类别处理工具失败。
@@ -262,6 +272,13 @@ class Request:
     # 入口注入的草稿创建函数 async (agent_type, spec, args) -> draft；为空时高风险工具直接拒绝。
     create_action_draft: Any = field(default=None, repr=False)
     action_drafts: List[Dict[str, Any]] = field(default_factory=list)
+    # 本会话之前轮次生成、仍在等待确认的草稿（公开视图）；非空且入口注入了撤回函数时，Agent 才拿到撤回工具。
+    earlier_pending: List[Dict[str, Any]] = field(default_factory=list)
+    # 入口注入的撤回函数 async (tool_name, order_id) -> [draft]；只能撤回之前轮次的草稿，不能执行。
+    withdraw_action_drafts: Any = field(default=None, repr=False)
+    withdrawn_drafts: List[Dict[str, Any]] = field(default_factory=list)
+    # 同一请求内相同的可重试工具调用只执行一次；并行 Agent 用 replace() 浅拷贝，共享同一个字典。
+    shared_tool_results: Dict[str, Any] = field(default_factory=dict, repr=False)
     # 用户确认执行时为草稿 ID，业务系统可作为幂等键。
     idempotency_key: Optional[str] = None
     language: str = ""                                      # zh / en，默认按消息判断
@@ -292,6 +309,8 @@ class OrchestratorResult:
     retryable: bool = False
     error_code: Optional[str] = None
     pending_actions: List[Dict[str, Any]] = field(default_factory=list)
+    # 本轮撤回的之前轮次草稿（用户在对话里改了主意）。
+    withdrawn_actions: List[Dict[str, Any]] = field(default_factory=list)
     # 交付检查报告，见 agents/delivery.py；只进轨迹，不直接返回给用户。
     delivery: Dict[str, Any] = field(default_factory=dict)
 
@@ -345,8 +364,13 @@ class BaseAgent:
                               if spec.allowed_agents is None or self.agent_type.value in spec.allowed_agents}
 
     def _tools_for(self, req: Request) -> Dict[str, AgentToolSpec]:
-        """寒暄和表扬直接回复，不给工具，省掉一轮模型调用。"""
-        return {} if req.intent in _BRIEF_ACK else self.get_tools()
+        """寒暄和表扬直接回复，不给工具，省掉一轮模型调用；本会话有待确认草稿时加上撤回工具。"""
+        if req.intent in _BRIEF_ACK:
+            return {}
+        tools = self.get_tools()
+        if req.earlier_pending and req.withdraw_action_drafts is not None:
+            tools.update(withdraw_tools())
+        return tools
 
     async def handle(self, req: Request) -> AgentResponse:
         t0 = time.monotonic()
@@ -469,6 +493,7 @@ class BaseAgent:
                     error_text = ""
                     error_code: Optional[str] = None
                     draft_id: Optional[str] = None
+                    shared = False
                     high_risk = spec is not None and requires_confirmation(spec)
                     try:
                         if spec is None:
@@ -511,9 +536,7 @@ class BaseAgent:
                             result_success = True
                         else:
                             req.tool_attempts.append({"tool_name": name, "retry_safe": spec.retry_safe})
-                            result = spec.handler(req, args)
-                            if inspect.isawaitable(result):
-                                result = await asyncio.wait_for(result, timeout=limits["tool_timeout_s"])
+                            result, shared = await _run_tool(spec, req, args, limits["tool_timeout_s"])
                             tools_used.append(name)
                             if isinstance(result, dict) and "success" in result:
                                 result_success = bool(result.get("success"))
@@ -551,6 +574,8 @@ class BaseAgent:
                             "result_titles": [item.get("title", "") for item in found[:8] if isinstance(item, dict)]
                             if isinstance(found, list) else None,
                             "cached": bool(result.get("cached")) if isinstance(result, dict) else False,
+                            # 复用了同一请求里相同调用的结果（例如并行 Agent 查同一个订单），没有再访问后端。
+                            "shared": shared,
                             "reranked": bool(result.get("reranked")) if isinstance(result, dict) else False,
                             "error": error_text,
                             "error_code": error_code,
@@ -645,6 +670,8 @@ class BaseAgent:
             )
         if set(BUSINESS_TOOL_NAMES) & set(self._tools_for(req)):
             prompt += _BUSINESS_GUIDE
+        if "withdraw_pending_actions" in self._tools_for(req):
+            prompt += _WITHDRAW_GUIDE
         skill_prompt = self._skill_manager.prompt_for(req.message, self.agent_type.value) if self._skill_manager else ""
         if skill_prompt:
             prompt += f"\n\n[动态 Skills]\n{skill_prompt}"
@@ -667,7 +694,62 @@ class BaseAgent:
         if state.get("missing"):
             # 只缺这些字段时才需要追问，并且一次只问一个。
             packet["missing_fields"] = list(state["missing"])
+        if req.earlier_pending:
+            # 之前轮次生成、用户还没确认的操作；用户改主意时用 withdraw_pending_actions 撤回。
+            packet["pending_actions"] = [{"tool_name": draft["tool_name"], "summary": draft["summary"]}
+                                         for draft in req.earlier_pending]
         return json.dumps(packet, ensure_ascii=False)
+
+
+async def _run_handler(spec: AgentToolSpec, req: Request, args: Dict[str, Any]) -> Any:
+    result = spec.handler(req, args)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+def _reusable(task: "asyncio.Future") -> bool:
+    """正在执行或已成功的调用可以复用；失败、超时取消的不复用，允许重新查询。"""
+    if not task.done():
+        return True
+    if task.cancelled() or task.exception() is not None:
+        return False
+    result = task.result()
+    return not (isinstance(result, dict) and result.get("success") is False)
+
+
+def _retrieve_exception(task: "asyncio.Future") -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _run_tool(spec: AgentToolSpec, req: Request, args: Dict[str, Any], timeout_s: float) -> Tuple[Any, bool]:
+    """执行不需要确认的工具，返回（结果, 是否复用了已有调用）。
+
+    可重试的工具在同一请求内按“工具名 + 参数”只执行一次：并行的两个 Agent 查同一个订单时，
+    后到的直接等前一个的结果，不再访问后端。不可重试的工具每次照常执行。
+    """
+    if not spec.retry_safe:
+        result = spec.handler(req, args)
+        if inspect.isawaitable(result):
+            result = await asyncio.wait_for(result, timeout=timeout_s)
+        return result, False
+    key = json.dumps([spec.name, args], sort_keys=True, ensure_ascii=True, default=str)
+    task = req.shared_tool_results.get(key)
+    shared = task is not None and _reusable(task)
+    if not shared:
+        task = asyncio.ensure_future(_run_handler(spec, req, args))
+        task.add_done_callback(_retrieve_exception)
+        req.shared_tool_results[key] = task
+    # asyncio.wait 超时不会取消任务；只有发起调用的一方超时才取消，等待同一结果的一方按超时处理。
+    done, _ = await asyncio.wait({task}, timeout=timeout_s)
+    if not done:
+        if not shared:
+            task.cancel()
+        raise asyncio.TimeoutError
+    if task.cancelled():
+        raise asyncio.TimeoutError
+    return task.result(), shared
 
 
 async def _complete(req: Request, client: Any, **kwargs: Any) -> Any:
@@ -1199,14 +1281,21 @@ class AgentOrchestrator:
         return result
 
     @staticmethod
+    def _split_drafts(req: Request) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """本轮的（待确认草稿, 撤回的之前轮次草稿）；已撤回的不再算待确认。"""
+        withdrawn = unique_drafts(req.withdrawn_drafts)
+        gone = {draft["draft_id"] for draft in withdrawn}
+        return [draft for draft in unique_drafts(req.action_drafts) if draft["draft_id"] not in gone], withdrawn
+
+    @staticmethod
     def _deliver(req: Request, content: str, tool_traces: List[Dict[str, Any]], drafts: List[Dict[str, Any]],
-                 status: str, *, fixed_text: bool = False):
+                 status: str, *, fixed_text: bool = False, withdrawn: Optional[List[Dict[str, Any]]] = None):
         """交付检查；固定话术（澄清、转人工交接）不需要检查。"""
         if fixed_text:
             outcome = "failed" if status == "failed" else "pending_confirmation" if drafts else "answered"
             return content, {"status": "fixed_text", "outcome": outcome}
         content, report = check_delivery(content, tool_traces=tool_traces, knowledge=req.knowledge, drafts=drafts,
-                                         status=status, lang=req.language)
+                                         status=status, lang=req.language, withdrawn=withdrawn)
         if report["status"] == "corrected":
             record_event("delivery_corrected")
             logger.warning("请求 %s 的回复声称完成未执行的操作：%s", req.request_id, report["unbacked_claims"])
@@ -1305,14 +1394,14 @@ class AgentOrchestrator:
             logger.warning(f"请求 {req.request_id} 触发升级: urgency={req.urgency}")
             # 生产环境：此处创建工单、通知人工客服
 
-        drafts = unique_drafts(req.action_drafts)
+        drafts, withdrawn = self._split_drafts(req)
         status = response.status if response.success else "failed"
         tool_traces = req.prefetch_traces + list(response.tool_traces)
         content, delivery = self._deliver(req, response.content, tool_traces, drafts, status,
-                                          fixed_text=response.agent_type == AgentType.ESCALATION)
+                                          fixed_text=response.agent_type == AgentType.ESCALATION, withdrawn=withdrawn)
         result = OrchestratorResult(
             request_id=req.request_id,
-            response=content + pending_notice(drafts, req.language),
+            response=content + pending_notice(drafts, req.language) + withdrawn_notice(withdrawn, req.language),
             agent_type=response.agent_type,
             intent=req.intent,
             escalated=escalated,
@@ -1328,6 +1417,7 @@ class AgentOrchestrator:
             retryable=not response.success and all(attempt.get("retry_safe", False) for attempt in req.tool_attempts),
             error_code=response.error_code if not response.success else None,
             pending_actions=drafts,
+            withdrawn_actions=withdrawn,
             delivery=delivery,
         )
         return self._finalize(req, result)
@@ -1359,11 +1449,11 @@ class AgentOrchestrator:
             for response in valid_responses
             for trace in response.tool_traces
         ]
-        drafts = unique_drafts(req.action_drafts)
-        content, delivery = self._deliver(req, composed.content, tool_traces, drafts, composed.status)
+        drafts, withdrawn = self._split_drafts(req)
+        content, delivery = self._deliver(req, composed.content, tool_traces, drafts, composed.status, withdrawn=withdrawn)
         result = OrchestratorResult(
             request_id=req.request_id,
-            response=content + pending_notice(drafts, req.language),
+            response=content + pending_notice(drafts, req.language) + withdrawn_notice(withdrawn, req.language),
             agent_type=decision.primary_agent,
             intent=req.intent,
             escalated=escalated,
@@ -1382,6 +1472,7 @@ class AgentOrchestrator:
             retryable=composed.status == "failed" and all(attempt.get("retry_safe", False) for attempt in req.tool_attempts),
             error_code="agent_failed" if composed.status == "failed" else None,
             pending_actions=drafts,
+            withdrawn_actions=withdrawn,
             delivery=delivery,
         )
         return self._finalize(req, result)

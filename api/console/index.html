@@ -217,7 +217,7 @@ const TEXT = {
        cancelDone:(id, amount)=>`订单 ${id} 已取消` + (amount ? `，${amount} 元原路退回` : ""),
        mallStatus:{approved:"已通过，原路退回", pending_review:"商城审核中"},
        replayAction:"回放只显示对话当时记录的状态，不能操作。",
-       actionStatus:{pending:"待确认", executing:"执行中", executed:"已执行", failed:"执行失败", outcome_unknown:"结果未知，请先核验", rejected:"已放弃"},
+       actionStatus:{pending:"待确认", executing:"执行中", executed:"已执行", failed:"执行失败", outcome_unknown:"结果未知，请先核验", rejected:"已放弃", withdrawn:"已撤回"},
        risk:{money:"资金", permission:"权限", notification:"通知", production:"生产环境", delete:"删除", modify:"修改"}},
   en: {live:"Live", replay:"Replay", turns:"Turns", calls:"Model calls", cost:"Cost", newSession:"New session", conversation:"Conversation", database:"Database",
        business:"Business", sessionState:"Session state", snapshot:"Snapshot", trace:"Trace", traceHint:"multi-agent orchestration", lgNode:"node", lgModel:"model",
@@ -240,7 +240,7 @@ const TEXT = {
        cancelDone:(id, amount)=>`Order ${id} cancelled` + (amount ? `, ¥${amount} refunded` : ""),
        mallStatus:{approved:"approved, refunded to the original method", pending_review:"under review"},
        replayAction:"Replay shows the status recorded at chat time; actions can't be taken here.",
-       actionStatus:{pending:"pending", executing:"running", executed:"done", failed:"failed", outcome_unknown:"outcome unknown, check first", rejected:"discarded"},
+       actionStatus:{pending:"pending", executing:"running", executed:"done", failed:"failed", outcome_unknown:"outcome unknown, check first", rejected:"discarded", withdrawn:"withdrawn"},
        risk:{money:"money", permission:"permission", notification:"notification", production:"production", delete:"delete", modify:"modify"}},
 };
 const SAMPLES = {zh:["我的订单 A12345 到哪了？","订单 A12347 不想要了，帮我退款","退款审核通过后多久能到账？","登录失败，还被重复扣款了","转人工","你们服务真不错，谢谢"],
@@ -331,10 +331,11 @@ function renderActions(turn) {
   for (const draft of turn.done.pending_actions) {
     const view = {...draft, ...((turn.actions || {})[draft.draft_id] || {})};
     const open = view.status === "pending";
+    const status = view.withdrawn ? "withdrawn" : view.status;
     const expires = open && view.expires_at ? `<span>${esc(t("validUntil"))} ${esc(String(view.expires_at).slice(11, 16))}</span>` : "";
     const node = el(`<div class="action" data-draft="${esc(draft.draft_id)}">
       <div class="action-head">${(view.risk_categories || []).map(c => `<span class="chip warn">${esc(t("risk")[c] || c)}</span>`).join("")}
-        <span class="chip ${ACTION_CLASS[view.status] ?? ""}">${esc(t("actionStatus")[view.status] || view.status)}</span>${expires}</div>
+        <span class="chip ${ACTION_CLASS[view.status] ?? ""}">${esc(t("actionStatus")[status] || status)}</span>${expires}</div>
       <div class="action-summary">${esc(view.summary)}</div>
       <div class="action-call mono" title="${esc(t("actionCall"))}">${esc(t("actionCall"))} ${esc(view.tool_name)} · ${esc(formatArgs(view.args))}</div>
       ${view.note ? `<div class="action-note ${view.bad ? "bad" : ""}">${esc(view.note)}</div>` : ""}
@@ -346,6 +347,19 @@ function renderActions(turn) {
     box.appendChild(node);
   }
   return box;
+}
+
+// 后面的轮次撤回了之前轮次的草稿（用户改了主意）：把那些卡片标成已撤回，按钮随之消失。
+function markWithdrawn(turns) {
+  for (const turn of turns) {
+    for (const draft of (turn.done && turn.done.withdrawn_actions) || []) {
+      for (const earlier of turns) {
+        if (earlier === turn || !((earlier.done && earlier.done.pending_actions) || []).some(d => d.draft_id === draft.draft_id)) continue;
+        earlier.actions = earlier.actions || {};
+        earlier.actions[draft.draft_id] = {...(earlier.actions[draft.draft_id] || {}), ...draft, busy:false};
+      }
+    }
+  }
 }
 
 function formatArgs(args) {
@@ -410,6 +424,7 @@ async function loadReplay(id) {
   const data = await json(`/admin/conversations/${id}`);
   S.replayId = id;
   S.turns = data.turns.filter(turn => turn.user != null).map(turn => ({message: turn.user, text: turn.assistant || "", done: turn.response, trace: null}));
+  markWithdrawn(S.turns);
   S.snaps = [{label: t("liveSnap"), session: data}];
   S.snap = 0;
   await Promise.all(S.turns.map(loadTrace));
@@ -449,7 +464,7 @@ async function send(message) {
         if (event === "status") turn.status = t("stage")[data.stage] || data.stage;
         else if (event === "delta") turn.text += data.text;
         else if (event === "reset") turn.text = "";
-        else if (event === "done") { turn.text = data.response; turn.done = data; }
+        else if (event === "done") { turn.text = data.response; turn.done = data; markWithdrawn(S.turns); }
         else if (event === "error") { turn.text = ""; turn.error = `${data.status} · ${data.detail}`; }
         updateBubble(turn);
       }
